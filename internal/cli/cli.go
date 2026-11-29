@@ -12,7 +12,7 @@ import (
 	"github.com/mujdecisy/lomorf/internal/transpiler"
 )
 
-var Version = "0.1.1"
+var Version = "0.1.2"
 
 var goKeywords = map[string]bool{
 	"break": true, "default": true, "func": true, "interface": true, "select": true,

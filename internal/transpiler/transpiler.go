@@ -37,21 +37,106 @@ func DefaultOptions() Options {
 }
 
 type loadedModule struct {
-	Stem    string
-	Path    string
-	Checked *checker.CheckedModule
-	Deps    []*loadedModule
+	Stem      string
+	Namespace string
+	Path      string
+	Checked   *checker.CheckedModule
+	Deps      []*loadedModule
 }
 
 type moduleLoader struct {
-	cache map[string]*loadedModule
-	stack []string
+	rootDir  string
+	subNsMap map[string][]string // subfolder namespace -> sorted abs paths of .py files in that subfolder
+	cache    map[string]*loadedModule
+	nsCache  map[string]*loadedPackageNamespace
+	stack    []string
 }
 
-func newModuleLoader() *moduleLoader {
+type loadedPackageNamespace struct {
+	Synthetic *checker.CheckedModule
+	Modules   []*loadedModule
+}
+
+func newModuleLoader(rootDir string, subNsMap map[string][]string) *moduleLoader {
 	return &moduleLoader{
-		cache: make(map[string]*loadedModule),
+		rootDir:  rootDir,
+		subNsMap: subNsMap,
+		cache:    make(map[string]*loadedModule),
+		nsCache:  make(map[string]*loadedPackageNamespace),
 	}
+}
+
+func (l *moduleLoader) namespaceForPath(absPath string) string {
+	dir := filepath.Dir(absPath)
+	if dir == l.rootDir {
+		return ""
+	}
+	if filepath.Dir(dir) == l.rootDir {
+		return filepath.Base(dir)
+	}
+	return ""
+}
+
+func (l *moduleLoader) loadNamespace(ns string, importPos lexer.Position) (*loadedPackageNamespace, error) {
+	if cached, ok := l.nsCache[ns]; ok {
+		return cached, nil
+	}
+	files, ok := l.subNsMap[ns]
+	if !ok || len(files) == 0 {
+		return nil, nil
+	}
+
+	merged := &checker.CheckedModule{
+		Namespace:     ns,
+		Classes:       make(map[string]*checker.ClassInfo),
+		LocalClasses:  make(map[string]*checker.ClassInfo),
+		Funcs:         make(map[string]*checker.FuncInfo),
+		LocalFuncs:    make(map[string]*checker.FuncInfo),
+		Globals:       make(map[string]*checker.Type),
+		LocalGlobals:  make(map[string]*checker.Type),
+		GlobalOrigins: make(map[string]checker.SymbolRef),
+	}
+
+	var ordered []*loadedModule
+	seen := make(map[string]bool)
+
+	for _, f := range files {
+		lm, err := l.loadFile(f, importPos)
+		if err != nil {
+			return nil, err
+		}
+		for _, dep := range lm.Deps {
+			if !seen[dep.Path] {
+				seen[dep.Path] = true
+				ordered = append(ordered, dep)
+			}
+		}
+		if !seen[lm.Path] {
+			seen[lm.Path] = true
+			ordered = append(ordered, lm)
+		}
+
+		for k, v := range lm.Checked.LocalClasses {
+			merged.Classes[k] = v
+			merged.LocalClasses[k] = v
+		}
+		for k, v := range lm.Checked.LocalFuncs {
+			merged.Funcs[k] = v
+			merged.LocalFuncs[k] = v
+		}
+		for k, v := range lm.Checked.LocalGlobals {
+			merged.Globals[k] = v
+			merged.LocalGlobals[k] = v
+			merged.GlobalOrigins[k] = checker.SymbolRef{Namespace: ns, Name: k}
+		}
+	}
+
+	pkg := &loadedPackageNamespace{
+		Synthetic: merged,
+		Modules:   ordered,
+	}
+	l.nsCache[ns] = pkg
+	return pkg, nil
 }
 
 func (l *moduleLoader) loadFile(inputPath string, importPos lexer.Position) (*loadedModule, error) {
@@ -64,9 +149,9 @@ func (l *moduleLoader) loadFile(inputPath string, importPos lexer.Position) (*lo
 		if active == absPath {
 			var cycle []string
 			for _, p := range l.stack[i:] {
-				cycle = append(cycle, filepath.Base(p))
+				cycle = append(cycle, l.relDisplay(p))
 			}
-			cycle = append(cycle, filepath.Base(absPath))
+			cycle = append(cycle, l.relDisplay(absPath))
 			return nil, &checker.ValidationError{
 				Diagnostics: []checker.Diagnostic{
 					{
@@ -104,82 +189,198 @@ func (l *moduleLoader) loadFile(inputPath string, importPos lexer.Position) (*lo
 		l.stack = l.stack[:len(l.stack)-1]
 	}()
 
-	dir := filepath.Dir(absPath)
-	siblingMap := make(map[string]*checker.CheckedModule)
+	curDir := filepath.Dir(absPath)
+	curNS := l.namespaceForPath(absPath)
+	availableImports := make(map[string]*checker.CheckedModule)
 	var allDeps []*loadedModule
 	seenDeps := make(map[string]bool)
+
+	addDep := func(dm *loadedModule) {
+		for _, trans := range dm.Deps {
+			if !seenDeps[trans.Path] {
+				seenDeps[trans.Path] = true
+				allDeps = append(allDeps, trans)
+			}
+		}
+		if !seenDeps[dm.Path] {
+			seenDeps[dm.Path] = true
+			allDeps = append(allDeps, dm)
+		}
+	}
 
 	for _, stmt := range mod.Stmts {
 		imp, ok := stmt.(*ast.ImportStmt)
 		if !ok {
 			continue
 		}
-		if imp.RelativeDots > 1 {
-			continue
-		}
-		candidates := collectLocalImportCandidates(imp)
+		candidates := collectImportCandidates(imp)
 		for _, cand := range candidates {
-			if _, already := siblingMap[cand.name]; already {
+			if _, already := availableImports[cand.key]; already {
 				continue
 			}
-			siblingPath := filepath.Join(dir, cand.name+".py")
-			info, statErr := os.Stat(siblingPath)
-			if statErr != nil || info.IsDir() {
-				continue
-			}
-			depMod, err := l.loadFile(siblingPath, cand.pos)
+			resolvedMod, resolvedDeps, err := l.resolveCandidate(curDir, curNS, absPath, cand)
 			if err != nil {
 				return nil, err
 			}
-			siblingMap[cand.name] = depMod.Checked
-			for _, trans := range depMod.Deps {
-				if !seenDeps[trans.Path] {
-					seenDeps[trans.Path] = true
-					allDeps = append(allDeps, trans)
+			if resolvedMod != nil {
+				availableImports[cand.key] = resolvedMod
+				for _, dm := range resolvedDeps {
+					addDep(dm)
 				}
-			}
-			if !seenDeps[depMod.Path] {
-				seenDeps[depMod.Path] = true
-				allDeps = append(allDeps, depMod)
 			}
 		}
 	}
 
-	checked, err := checker.CheckWithImports(mod, siblingMap)
+	checked, err := checker.CheckModule(mod, curNS, availableImports)
 	if err != nil {
 		return nil, err
 	}
 
 	stem := strings.TrimSuffix(filepath.Base(inputPath), filepath.Ext(inputPath))
 	lm := &loadedModule{
-		Stem:    stem,
-		Path:    absPath,
-		Checked: checked,
-		Deps:    allDeps,
+		Stem:      stem,
+		Namespace: curNS,
+		Path:      absPath,
+		Checked:   checked,
+		Deps:      allDeps,
 	}
 	l.cache[absPath] = lm
 	return lm, nil
 }
 
+func (l *moduleLoader) relDisplay(absPath string) string {
+	if rel, err := filepath.Rel(l.rootDir, absPath); err == nil && !strings.HasPrefix(rel, "..") {
+		return rel
+	}
+	return filepath.Base(absPath)
+}
+
 type importCandidate struct {
+	key  string
+	dots int
 	name string
 	pos  lexer.Position
 }
 
-func collectLocalImportCandidates(imp *ast.ImportStmt) []importCandidate {
+func collectImportCandidates(imp *ast.ImportStmt) []importCandidate {
 	var out []importCandidate
-	if !imp.IsFrom || (imp.RelativeDots == 1 && imp.Module == "") {
+	if !imp.IsFrom || imp.Module == "" {
 		for _, item := range imp.Items {
-			if item.Name != "" && item.Name != "*" && !strings.Contains(item.Name, ".") {
-				out = append(out, importCandidate{name: item.Name, pos: item.Pos})
+			if item.Name != "" && item.Name != "*" {
+				out = append(out, importCandidate{
+					key:  checker.ImportLookupKey(imp.RelativeDots, item.Name),
+					dots: imp.RelativeDots,
+					name: item.Name,
+					pos:  item.Pos,
+				})
 			}
 		}
 		return out
 	}
-	if imp.Module != "" && !strings.Contains(imp.Module, ".") {
-		out = append(out, importCandidate{name: imp.Module, pos: imp.Pos})
+	if imp.Module != "" {
+		out = append(out, importCandidate{
+			key:  checker.ImportLookupKey(imp.RelativeDots, imp.Module),
+			dots: imp.RelativeDots,
+			name: imp.Module,
+			pos:  imp.Pos,
+		})
 	}
 	return out
+}
+
+func (l *moduleLoader) resolveCandidate(curDir, curNS, selfAbsPath string, cand importCandidate) (*checker.CheckedModule, []*loadedModule, error) {
+	// Reject any relative import that climbs above rootDir
+	if cand.dots > 2 || (cand.dots == 2 && curNS == "") {
+		return nil, nil, nil
+	}
+
+	loadSingleFile := func(p string) (*checker.CheckedModule, []*loadedModule, error) {
+		info, err := os.Stat(p)
+		if err != nil || info.IsDir() {
+			return nil, nil, nil
+		}
+		dm, err := l.loadFile(p, cand.pos)
+		if err != nil {
+			return nil, nil, err
+		}
+		return dm.Checked, []*loadedModule{dm}, nil
+	}
+
+	loadSubfolderNS := func(ns string) (*checker.CheckedModule, []*loadedModule, error) {
+		if curNS == ns {
+			// Importing own enclosing namespace package as a whole from inside itself is circular
+			return nil, nil, nil
+		}
+		pkg, err := l.loadNamespace(ns, cand.pos)
+		if err != nil || pkg == nil {
+			return nil, nil, err
+		}
+		return pkg.Synthetic, pkg.Modules, nil
+	}
+
+	switch cand.dots {
+	case 0:
+		if !strings.Contains(cand.name, ".") {
+			// 1. Sibling .py file in current folder
+			if cm, deps, err := loadSingleFile(filepath.Join(curDir, cand.name+".py")); cm != nil || err != nil {
+				return cm, deps, err
+			}
+			// 2. Root-level .py file (when importing from inside a subfolder)
+			if curDir != l.rootDir {
+				if cm, deps, err := loadSingleFile(filepath.Join(l.rootDir, cand.name+".py")); cm != nil || err != nil {
+					return cm, deps, err
+				}
+			}
+			// 3. 1-level subfolder namespace `<rootDir>/<name>/`
+			return loadSubfolderNS(cand.name)
+		}
+		// Dotted `ns.module` (only 1-level subfolder `<rootDir>/<ns>/<module>.py`)
+		parts := strings.Split(cand.name, ".")
+		if len(parts) == 2 {
+			if _, ok := l.subNsMap[parts[0]]; ok {
+				return loadSingleFile(filepath.Join(l.rootDir, parts[0], parts[1]+".py"))
+			}
+		}
+		return nil, nil, nil
+
+	case 1:
+		if strings.Contains(cand.name, ".") {
+			if curNS == "" {
+				parts := strings.Split(cand.name, ".")
+				if len(parts) == 2 {
+					if _, ok := l.subNsMap[parts[0]]; ok {
+						return loadSingleFile(filepath.Join(l.rootDir, parts[0], parts[1]+".py"))
+					}
+				}
+			}
+			return nil, nil, nil
+		}
+		if cm, deps, err := loadSingleFile(filepath.Join(curDir, cand.name+".py")); cm != nil || err != nil {
+			return cm, deps, err
+		}
+		if curNS == "" {
+			return loadSubfolderNS(cand.name)
+		}
+		return nil, nil, nil
+
+	case 2:
+		// curNS != "" guaranteed here; `..` refers to l.rootDir
+		if !strings.Contains(cand.name, ".") {
+			if cm, deps, err := loadSingleFile(filepath.Join(l.rootDir, cand.name+".py")); cm != nil || err != nil {
+				return cm, deps, err
+			}
+			return loadSubfolderNS(cand.name)
+		}
+		parts := strings.Split(cand.name, ".")
+		if len(parts) == 2 {
+			if _, ok := l.subNsMap[parts[0]]; ok {
+				return loadSingleFile(filepath.Join(l.rootDir, parts[0], parts[1]+".py"))
+			}
+		}
+		return nil, nil, nil
+	}
+
+	return nil, nil, nil
 }
 
 // CheckSource validates standalone Python source syntax, formatting/indentation, and all mandatory transpilation rules.
@@ -236,8 +437,26 @@ func TranspileSource(filename string, src string, opts Options) (*Result, error)
 	return res, nil
 }
 
-// CheckDir validates every .py file in a directory (rejecting non-directory paths),
-// resolves same-folder sibling imports in topological order, and verifies there are no cross-file symbol collisions.
+func isValidNamespaceIdent(name string) bool {
+	if name == "" {
+		return false
+	}
+	for i, r := range name {
+		if i == 0 {
+			if !unicode.IsLetter(r) && r != '_' {
+				return false
+			}
+		} else {
+			if !unicode.IsLetter(r) && !unicode.IsDigit(r) && r != '_' {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// CheckDir validates every .py file in inputDir and its 1-level namespace subfolders,
+// resolves imports in topological order, and verifies symbol uniqueness per namespace.
 func CheckDir(inputDir string) ([]*checker.CheckedModule, error) {
 	info, err := os.Stat(inputDir)
 	if err != nil {
@@ -247,26 +466,96 @@ func CheckDir(inputDir string) ([]*checker.CheckedModule, error) {
 		return nil, fmt.Errorf("input %q must be a directory (individual files are not accepted)", inputDir)
 	}
 
-	entries, err := os.ReadDir(inputDir)
+	absRoot, err := filepath.Abs(inputDir)
 	if err != nil {
 		return nil, err
 	}
-	var pyFiles []string
+
+	entries, err := os.ReadDir(absRoot)
+	if err != nil {
+		return nil, err
+	}
+
+	var rootPyFiles []string
+	subNsMap := make(map[string][]string)
+	var subNames []string
+
 	for _, e := range entries {
-		if !e.IsDir() && strings.HasSuffix(e.Name(), ".py") {
-			pyFiles = append(pyFiles, filepath.Join(inputDir, e.Name()))
+		name := e.Name()
+		if strings.HasPrefix(name, ".") || name == "__pycache__" {
+			continue
+		}
+		if !e.IsDir() {
+			if strings.HasSuffix(name, ".py") {
+				rootPyFiles = append(rootPyFiles, filepath.Join(absRoot, name))
+			}
+			continue
+		}
+
+		// 1-level subfolder -> namespace
+		subPath := filepath.Join(absRoot, name)
+		subEntries, err := os.ReadDir(subPath)
+		if err != nil {
+			return nil, err
+		}
+		var nsPyFiles []string
+		for _, se := range subEntries {
+			sName := se.Name()
+			if strings.HasPrefix(sName, ".") || sName == "__pycache__" {
+				continue
+			}
+			if se.IsDir() {
+				// Reject deeper nested directories containing .py files
+				nestedHasPy, err := dirContainsPyFiles(filepath.Join(subPath, sName))
+				if err != nil {
+					return nil, err
+				}
+				if nestedHasPy {
+					return nil, &checker.ValidationError{
+						Diagnostics: []checker.Diagnostic{
+							{
+								File:    filepath.Join(inputDir, name, sName),
+								Pos:     lexer.Position{Line: 1, Column: 1},
+								Code:    checker.ErrUnsupportedConstruct,
+								Message: fmt.Sprintf("nested subfolders deeper than 1 level (%s/%s) are not supported; group files under single-level namespace folders", name, sName),
+							},
+						},
+					}
+				}
+				continue
+			}
+			if strings.HasSuffix(sName, ".py") {
+				nsPyFiles = append(nsPyFiles, filepath.Join(subPath, sName))
+			}
+		}
+		if len(nsPyFiles) > 0 {
+			if !isValidNamespaceIdent(name) {
+				return nil, fmt.Errorf("subfolder name %q is not a valid namespace identifier", name)
+			}
+			sort.Strings(nsPyFiles)
+			subNsMap[name] = nsPyFiles
+			subNames = append(subNames, name)
 		}
 	}
-	sort.Strings(pyFiles)
-	if len(pyFiles) == 0 {
+
+	sort.Strings(rootPyFiles)
+	sort.Strings(subNames)
+
+	var allPyFiles []string
+	for _, ns := range subNames {
+		allPyFiles = append(allPyFiles, subNsMap[ns]...)
+	}
+	allPyFiles = append(allPyFiles, rootPyFiles...)
+
+	if len(allPyFiles) == 0 {
 		return nil, fmt.Errorf("no .py files found in directory %q", inputDir)
 	}
 
-	loader := newModuleLoader()
+	loader := newModuleLoader(absRoot, subNsMap)
 	var ordered []*loadedModule
 	seen := make(map[string]bool)
 
-	for _, f := range pyFiles {
+	for _, f := range allPyFiles {
 		lm, err := loader.loadFile(f, lexer.Position{Line: 1, Column: 1})
 		if err != nil {
 			return nil, err
@@ -283,17 +572,42 @@ func CheckDir(inputDir string) ([]*checker.CheckedModule, error) {
 		}
 	}
 
-	// Ensure no duplicate top-level symbols across all files in the bundle
+	// Ensure symbol uniqueness within each namespace, and ensure root symbols don't collide with subfolder namespace names
 	modules := make([]*checker.CheckedModule, len(ordered))
 	var diags []checker.Diagnostic
-	declaredBy := make(map[string]string)
+	declaredByNS := make(map[string]map[string]string) // namespace -> symbol -> file
+
+	getNSMap := func(ns string) map[string]string {
+		m, ok := declaredByNS[ns]
+		if !ok {
+			m = make(map[string]string)
+			declaredByNS[ns] = m
+		}
+		return m
+	}
 
 	for i, lm := range ordered {
 		modules[i] = lm.Checked
-		base := filepath.Base(lm.Path)
+		ns := lm.Namespace
+		nsMap := getNSMap(ns)
+		relFile := loader.relDisplay(lm.Path)
+
+		checkRootNSConflict := func(pos lexer.Position, sym string) {
+			if ns == "" {
+				if _, isSubNS := subNsMap[sym]; isSubNS {
+					diags = append(diags, checker.Diagnostic{
+						File:    lm.Checked.Module.Filename,
+						Pos:     pos,
+						Code:    checker.ErrDuplicateDecl,
+						Message: fmt.Sprintf("root symbol %q conflicts with subfolder namespace %q", sym, sym),
+					})
+				}
+			}
+		}
 
 		for _, cls := range lm.Checked.ClassOrder {
-			if prev, dup := declaredBy[cls.Name]; dup {
+			checkRootNSConflict(cls.Decl.Pos, cls.Name)
+			if prev, dup := nsMap[cls.Name]; dup {
 				diags = append(diags, checker.Diagnostic{
 					File:    lm.Checked.Module.Filename,
 					Pos:     cls.Decl.Pos,
@@ -301,13 +615,14 @@ func CheckDir(inputDir string) ([]*checker.CheckedModule, error) {
 					Message: fmt.Sprintf("class %q conflicts with symbol already declared in %s", cls.Name, prev),
 				})
 			} else {
-				declaredBy[cls.Name] = base
+				nsMap[cls.Name] = relFile
 			}
 		}
 		for _, stmt := range lm.Checked.Module.Stmts {
 			if assign, ok := stmt.(*ast.AssignStmt); ok {
 				if id, ok := assign.Target.(*ast.IdentExpr); ok {
-					if prev, dup := declaredBy[id.Name]; dup {
+					checkRootNSConflict(assign.Pos, id.Name)
+					if prev, dup := nsMap[id.Name]; dup {
 						diags = append(diags, checker.Diagnostic{
 							File:    lm.Checked.Module.Filename,
 							Pos:     assign.Pos,
@@ -315,13 +630,14 @@ func CheckDir(inputDir string) ([]*checker.CheckedModule, error) {
 							Message: fmt.Sprintf("variable %q conflicts with symbol already declared in %s", id.Name, prev),
 						})
 					} else {
-						declaredBy[id.Name] = base
+						nsMap[id.Name] = relFile
 					}
 				}
 			}
 		}
 		for _, fn := range lm.Checked.FuncOrder {
-			if prev, dup := declaredBy[fn.Name]; dup {
+			checkRootNSConflict(fn.Decl.Pos, fn.Name)
+			if prev, dup := nsMap[fn.Name]; dup {
 				diags = append(diags, checker.Diagnostic{
 					File:    lm.Checked.Module.Filename,
 					Pos:     fn.Decl.Pos,
@@ -329,7 +645,7 @@ func CheckDir(inputDir string) ([]*checker.CheckedModule, error) {
 					Message: fmt.Sprintf("function %q conflicts with symbol already declared in %s", fn.Name, prev),
 				})
 			} else {
-				declaredBy[fn.Name] = base
+				nsMap[fn.Name] = relFile
 			}
 		}
 	}
@@ -340,7 +656,26 @@ func CheckDir(inputDir string) ([]*checker.CheckedModule, error) {
 	return modules, nil
 }
 
-// TranspileDir validates all .py files in inputDir and bundles them into ONE Go file and/or ONE TypeScript file.
+func dirContainsPyFiles(dir string) (bool, error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return false, err
+	}
+	for _, e := range entries {
+		if e.IsDir() {
+			has, err := dirContainsPyFiles(filepath.Join(dir, e.Name()))
+			if err != nil || has {
+				return has, err
+			}
+		} else if strings.HasSuffix(e.Name(), ".py") {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// TranspileDir validates all .py files in inputDir (including 1-level namespace subfolders)
+// and bundles them into ONE Go file and/or ONE TypeScript file.
 func TranspileDir(inputDir string, outGoFile string, outTSFile string, opts Options) (*Result, error) {
 	modules, err := CheckDir(inputDir)
 	if err != nil {

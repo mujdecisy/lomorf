@@ -22,8 +22,9 @@ const (
 
 type Type struct {
 	Kind      TypeKind
-	Name      string  // canonical name for KindClass
-	TSName    string  // optional local/qualified TS name override for imported classes
+	Namespace string  // subfolder namespace for KindClass (empty for root)
+	Name      string  // canonical short name for KindClass
+	TSName    string  // optional local/qualified TS name override
 	ElemType  *Type   // for KindList, KindSet, KindOptional
 	ElemTypes []*Type // for KindTuple
 	KeyType   *Type   // for KindDict
@@ -54,6 +55,10 @@ func DictOf(key, val *Type) *Type {
 
 func ClassType(name string) *Type {
 	return &Type{Kind: KindClass, Name: name}
+}
+
+func NamespacedClassType(namespace, name string) *Type {
+	return &Type{Kind: KindClass, Namespace: namespace, Name: name}
 }
 
 func QualifiedClassType(canonicalName, tsName string) *Type {
@@ -103,6 +108,9 @@ func (t *Type) String() string {
 		}
 		return out + "]"
 	case KindClass:
+		if t.Namespace != "" {
+			return t.Namespace + "." + t.Name
+		}
 		return t.Name
 	case KindOptional:
 		return fmt.Sprintf("%s | None", t.ElemType.String())
@@ -120,7 +128,7 @@ func (t *Type) Equals(other *Type) bool {
 	}
 	switch t.Kind {
 	case KindClass:
-		return t.Name == other.Name
+		return t.Namespace == other.Namespace && t.Name == other.Name
 	case KindList, KindSet, KindOptional:
 		return t.ElemType.Equals(other.ElemType)
 	case KindDict:

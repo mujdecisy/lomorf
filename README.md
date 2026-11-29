@@ -49,6 +49,16 @@ lomorf transpile -in tests/py/test2 -out ./out/assets.ts -lang ts
 lomorf transpile -in tests/py/test1 -out tests/out/test1 -lang all -package test1
 ```
 
+### 3. Subfolder Namespaces (Non-OOP Grouping)
+
+Place `.py` files inside 1-level subfolders under your input folder (e.g., `billing/`, `inventory/`) to group structs, constants, and functions into namespaces without OOP classes:
+
+- **Python**: `import billing` → `b: billing.Item = billing.Item()`, `billing.total_with_tax(b)`, `billing.TAX_RATE`
+- **Go (single `.go` file)**: `var b pkg.BillingItem = pkg.Billing.Item()`, `pkg.Billing.TotalWithTax(b)`, `pkg.Billing.TAXRATE`
+- **TypeScript (single `.ts` file)**: `const b: billing.Item = billing.Item()`, `billing.total_with_tax(b)`, `billing.TAX_RATE`
+
+Different subfolder namespaces can safely declare structs, constants, and functions with the same short names (e.g., `billing.Item` and `inventory.Item`, `billing.validate()` and `inventory.validate()`). See `tests/py/test5/` for a working example.
+
 ### Flags
 
 | Flag | Modes | Description |

@@ -42,6 +42,7 @@ type FieldInfo struct {
 }
 
 type ClassInfo struct {
+	Namespace  string
 	Name       string
 	Fields     []*FieldInfo
 	FieldIndex map[string]*FieldInfo
@@ -59,10 +60,16 @@ type HoistedVar struct {
 }
 
 type FuncInfo struct {
+	Namespace  string
 	Name       string
 	Params     []*ParamInfo
 	ReturnType *Type
 	Decl       *ast.FuncDecl
+}
+
+type SymbolRef struct {
+	Namespace string
+	Name      string
 }
 
 type ImportedSymbol struct {
@@ -78,26 +85,30 @@ type NamespaceImport struct {
 }
 
 type CheckedModule struct {
-	Module           *ast.Module
-	Classes          map[string]*ClassInfo // local + imported classes (keyed by local name)
-	LocalClasses     map[string]*ClassInfo // only classes declared in this module
-	ClassOrder       []*ClassInfo          // only classes declared in this module
-	Funcs            map[string]*FuncInfo  // local + imported funcs (keyed by local name)
-	LocalFuncs       map[string]*FuncInfo  // only funcs declared in this module
-	FuncOrder        []*FuncInfo           // only funcs declared in this module
-	Globals          map[string]*Type      // local + imported globals (keyed by local name)
-	LocalGlobals     map[string]*Type      // only globals declared in this module
-	Imports          []*ImportedSymbol
-	Namespaces       []*NamespaceImport
-	NamespaceMap     map[string]*CheckedModule // alias -> imported sibling module
-	OrigSymbolNames  map[string]string         // local alias -> original name in sibling module
-	ImportedTSNames  map[string]string         // local class name -> TS display name (for aliases)
-	NamespaceExprRef map[ast.Expr]string       // namespace.member expr -> original member name (for Go codegen)
-	ExprTypes        map[ast.Expr]*Type
-	VarDecls         map[*ast.AssignStmt]bool
-	HoistedVars      map[*ast.FuncDecl][]HoistedVar
-	DerefExprs       map[ast.Expr]bool
-	WrapOptional     map[ast.Expr]bool
+	Module            *ast.Module
+	Namespace         string                // subfolder namespace (empty for root folder files)
+	Classes           map[string]*ClassInfo // local + imported classes (keyed by local name)
+	LocalClasses      map[string]*ClassInfo // only classes declared in this module
+	ClassOrder        []*ClassInfo          // only classes declared in this module
+	Funcs             map[string]*FuncInfo  // local + imported funcs (keyed by local name)
+	LocalFuncs        map[string]*FuncInfo  // only funcs declared in this module
+	FuncOrder         []*FuncInfo           // only funcs declared in this module
+	Globals           map[string]*Type      // local + imported globals (keyed by local name)
+	LocalGlobals      map[string]*Type      // only globals declared in this module
+	GlobalOrigins     map[string]SymbolRef  // global name (local or imported) -> canonical {Namespace, Name}
+	Imports           []*ImportedSymbol
+	Namespaces        []*NamespaceImport
+	NamespaceMap      map[string]*CheckedModule // alias -> imported module / subfolder namespace
+	OrigSymbolNames   map[string]string         // local alias -> original name
+	SymbolRefs        map[string]SymbolRef      // local identifier -> canonical {Namespace, Name}
+	ImportedTSNames   map[string]string         // local class name -> TS display name
+	NamespaceExprRef  map[ast.Expr]string       // namespace.member expr -> original member name
+	NamespaceExprRefs map[ast.Expr]SymbolRef    // namespace.member expr -> canonical {Namespace, Name}
+	ExprTypes         map[ast.Expr]*Type
+	VarDecls          map[*ast.AssignStmt]bool
+	HoistedVars       map[*ast.FuncDecl][]HoistedVar
+	DerefExprs        map[ast.Expr]bool
+	WrapOptional      map[ast.Expr]bool
 }
 
 type scope struct {
@@ -164,31 +175,39 @@ func (c *Checker) isBlockInScope(originID int) bool {
 }
 
 func Check(mod *ast.Module) (*CheckedModule, error) {
-	return CheckWithImports(mod, nil)
+	return CheckModule(mod, "", nil)
 }
 
 func CheckWithImports(mod *ast.Module, siblingModules map[string]*CheckedModule) (*CheckedModule, error) {
+	return CheckModule(mod, "", siblingModules)
+}
+
+func CheckModule(mod *ast.Module, namespace string, siblingModules map[string]*CheckedModule) (*CheckedModule, error) {
 	c := &Checker{
 		file:           mod.Filename,
 		mod:            mod,
 		siblingModules: siblingModules,
 		checked: &CheckedModule{
-			Module:           mod,
-			Classes:          make(map[string]*ClassInfo),
-			LocalClasses:     make(map[string]*ClassInfo),
-			Funcs:            make(map[string]*FuncInfo),
-			LocalFuncs:       make(map[string]*FuncInfo),
-			Globals:          make(map[string]*Type),
-			LocalGlobals:     make(map[string]*Type),
-			NamespaceMap:     make(map[string]*CheckedModule),
-			OrigSymbolNames:  make(map[string]string),
-			ImportedTSNames:  make(map[string]string),
-			NamespaceExprRef: make(map[ast.Expr]string),
-			ExprTypes:        make(map[ast.Expr]*Type),
-			VarDecls:         make(map[*ast.AssignStmt]bool),
-			HoistedVars:      make(map[*ast.FuncDecl][]HoistedVar),
-			DerefExprs:       make(map[ast.Expr]bool),
-			WrapOptional:     make(map[ast.Expr]bool),
+			Module:            mod,
+			Namespace:         namespace,
+			Classes:           make(map[string]*ClassInfo),
+			LocalClasses:      make(map[string]*ClassInfo),
+			Funcs:             make(map[string]*FuncInfo),
+			LocalFuncs:        make(map[string]*FuncInfo),
+			Globals:           make(map[string]*Type),
+			LocalGlobals:      make(map[string]*Type),
+			GlobalOrigins:     make(map[string]SymbolRef),
+			NamespaceMap:      make(map[string]*CheckedModule),
+			OrigSymbolNames:   make(map[string]string),
+			SymbolRefs:        make(map[string]SymbolRef),
+			ImportedTSNames:   make(map[string]string),
+			NamespaceExprRef:  make(map[ast.Expr]string),
+			NamespaceExprRefs: make(map[ast.Expr]SymbolRef),
+			ExprTypes:         make(map[ast.Expr]*Type),
+			VarDecls:          make(map[*ast.AssignStmt]bool),
+			HoistedVars:       make(map[*ast.FuncDecl][]HoistedVar),
+			DerefExprs:        make(map[ast.Expr]bool),
+			WrapOptional:      make(map[ast.Expr]bool),
 		},
 	}
 
@@ -242,6 +261,7 @@ func (c *Checker) run() {
 				}
 			}
 			info := &ClassInfo{
+				Namespace:  c.checked.Namespace,
 				Name:       s.Name,
 				FieldIndex: make(map[string]*FieldInfo),
 				Decl:       s,
@@ -249,6 +269,7 @@ func (c *Checker) run() {
 			c.checked.Classes[s.Name] = info
 			c.checked.LocalClasses[s.Name] = info
 			c.checked.ClassOrder = append(c.checked.ClassOrder, info)
+			c.checked.SymbolRefs[s.Name] = SymbolRef{Namespace: c.checked.Namespace, Name: s.Name}
 		}
 	}
 
@@ -293,7 +314,7 @@ func (c *Checker) run() {
 				continue
 			}
 			c.checkSiblingCollision(s.Pos, s.Name)
-			fnInfo := &FuncInfo{Name: s.Name, Decl: s}
+			fnInfo := &FuncInfo{Namespace: c.checked.Namespace, Name: s.Name, Decl: s}
 			seenParams := make(map[string]bool)
 			for _, p := range s.Params {
 				if p.VarArgs || p.KwArgs {
@@ -325,6 +346,7 @@ func (c *Checker) run() {
 			c.checked.Funcs[s.Name] = fnInfo
 			c.checked.LocalFuncs[s.Name] = fnInfo
 			c.checked.FuncOrder = append(c.checked.FuncOrder, fnInfo)
+			c.checked.SymbolRefs[s.Name] = SymbolRef{Namespace: c.checked.Namespace, Name: s.Name}
 		}
 	}
 
@@ -353,31 +375,36 @@ func (c *Checker) run() {
 	}
 }
 
+func ImportLookupKey(dots int, mod string) string {
+	return strings.Repeat(".", dots) + mod
+}
+
 func (c *Checker) checkTopLevelImport(s *ast.ImportStmt) {
-	if s.RelativeDots > 1 {
-		c.addError(s.Pos, ErrNoImports, "parent-directory import is forbidden: only sibling .py files in the same folder may be imported")
+	if s.RelativeDots > 2 {
+		c.addError(s.Pos, ErrNoImports, "relative import escaping outside the input root folder is forbidden")
 		return
 	}
 
-	// `import a, b` or `from . import a, b`
-	if !s.IsFrom || (s.RelativeDots == 1 && s.Module == "") {
+	// `import a, b`, `import ns.mod as m`, `from . import a`, or `from .. import ns`
+	if !s.IsFrom || s.Module == "" {
 		for _, item := range s.Items {
 			if item.Name == "*" {
 				c.addError(item.Pos, ErrUnsupportedConstruct, "wildcard imports ('*') are not supported")
 				continue
 			}
-			if strings.Contains(item.Name, ".") {
-				c.addError(item.Pos, ErrNoImports, "importing %q is forbidden: only sibling .py files in the same folder may be imported", item.Name)
-				continue
-			}
-			dep, ok := c.siblingModules[item.Name]
+			key := ImportLookupKey(s.RelativeDots, item.Name)
+			dep, ok := c.siblingModules[key]
 			if !ok {
-				c.addError(item.Pos, ErrNoImports, "importing %q is forbidden: no sibling %s.py found in the same folder", item.Name, item.Name)
+				c.addError(item.Pos, ErrNoImports, "importing %q is forbidden: module not found inside input folder (no external libraries allowed)", key)
 				continue
 			}
-			alias := item.Name
-			if item.Alias != "" {
-				alias = item.Alias
+			alias := item.Alias
+			if alias == "" {
+				if strings.Contains(item.Name, ".") {
+					c.addError(item.Pos, ErrUnsupportedConstruct, "dotted import 'import %s' requires an alias ('import %s as <alias>') or 'from %s import ...'", item.Name, item.Name, item.Name)
+					continue
+				}
+				alias = item.Name
 			}
 			if _, exists := c.checked.NamespaceMap[alias]; exists {
 				c.addError(item.Pos, ErrDuplicateDecl, "duplicate imported module alias %q", alias)
@@ -392,14 +419,11 @@ func (c *Checker) checkTopLevelImport(s *ast.ImportStmt) {
 		return
 	}
 
-	// `from mod import Name [as Alias]` or `from .mod import Name [as Alias]`
-	if strings.Contains(s.Module, ".") {
-		c.addError(s.Pos, ErrNoImports, "importing from %q is forbidden: only sibling .py files in the same folder may be imported", s.Module)
-		return
-	}
-	dep, ok := c.siblingModules[s.Module]
+	// `from mod import Name [as Alias]`, `from ns.mod import ...`, `from .mod import ...`, `from ..ns import ...`
+	key := ImportLookupKey(s.RelativeDots, s.Module)
+	dep, ok := c.siblingModules[key]
 	if !ok {
-		c.addError(s.Pos, ErrNoImports, "importing from %q is forbidden: no sibling %s.py found in the same folder", s.Module, s.Module)
+		c.addError(s.Pos, ErrNoImports, "importing from %q is forbidden: module not found inside input folder (no external libraries allowed)", key)
 		return
 	}
 
@@ -419,6 +443,7 @@ func (c *Checker) checkTopLevelImport(s *ast.ImportStmt) {
 			}
 			c.checked.Classes[localName] = cls
 			c.checked.OrigSymbolNames[localName] = cls.Name
+			c.checked.SymbolRefs[localName] = SymbolRef{Namespace: cls.Namespace, Name: cls.Name}
 			if localName != cls.Name {
 				c.checked.ImportedTSNames[localName] = localName
 			}
@@ -437,6 +462,7 @@ func (c *Checker) checkTopLevelImport(s *ast.ImportStmt) {
 			}
 			c.checked.Funcs[localName] = fn
 			c.checked.OrigSymbolNames[localName] = fn.Name
+			c.checked.SymbolRefs[localName] = SymbolRef{Namespace: fn.Namespace, Name: fn.Name}
 			c.checked.Imports = append(c.checked.Imports, &ImportedSymbol{
 				Module:    s.Module,
 				OrigName:  item.Name,
@@ -450,8 +476,14 @@ func (c *Checker) checkTopLevelImport(s *ast.ImportStmt) {
 				c.addError(item.Pos, ErrDuplicateDecl, "duplicate imported variable %q", localName)
 				continue
 			}
+			origin, hasOrigin := dep.GlobalOrigins[item.Name]
+			if !hasOrigin {
+				origin = SymbolRef{Namespace: dep.Namespace, Name: item.Name}
+			}
 			c.checked.Globals[localName] = gt
-			c.checked.OrigSymbolNames[localName] = item.Name
+			c.checked.GlobalOrigins[localName] = origin
+			c.checked.OrigSymbolNames[localName] = origin.Name
+			c.checked.SymbolRefs[localName] = origin
 			c.checked.Imports = append(c.checked.Imports, &ImportedSymbol{
 				Module:    s.Module,
 				OrigName:  item.Name,
@@ -466,36 +498,40 @@ func (c *Checker) checkTopLevelImport(s *ast.ImportStmt) {
 
 func (c *Checker) checkSiblingCollision(pos lexer.Position, name string) {
 	for modName, dep := range c.siblingModules {
+		if dep.Namespace != c.checked.Namespace {
+			continue
+		}
 		if _, ok := dep.LocalClasses[name]; ok {
-			c.addError(pos, ErrDuplicateDecl, "symbol %q conflicts with class in imported sibling module %q (sibling modules share a Go package)", name, modName)
+			c.addError(pos, ErrDuplicateDecl, "symbol %q conflicts with class in sibling module %q within the same namespace", name, modName)
 			return
 		}
 		if _, ok := dep.LocalFuncs[name]; ok {
-			c.addError(pos, ErrDuplicateDecl, "symbol %q conflicts with function in imported sibling module %q (sibling modules share a Go package)", name, modName)
+			c.addError(pos, ErrDuplicateDecl, "symbol %q conflicts with function in sibling module %q within the same namespace", name, modName)
 			return
 		}
 		if _, ok := dep.LocalGlobals[name]; ok {
-			c.addError(pos, ErrDuplicateDecl, "symbol %q conflicts with variable in imported sibling module %q (sibling modules share a Go package)", name, modName)
+			c.addError(pos, ErrDuplicateDecl, "symbol %q conflicts with variable in sibling module %q within the same namespace", name, modName)
 			return
 		}
 	}
 }
 
-func (c *Checker) lookupClassByCanonicalName(name string) *ClassInfo {
-	if cls, ok := c.checked.Classes[name]; ok && cls.Name == name {
-		return cls
-	}
+func (c *Checker) lookupClass(namespace, name string) *ClassInfo {
 	for _, cls := range c.checked.Classes {
-		if cls.Name == name {
+		if cls.Namespace == namespace && cls.Name == name {
 			return cls
+		}
+	}
+	for _, dep := range c.checked.NamespaceMap {
+		for _, cls := range dep.Classes {
+			if cls.Namespace == namespace && cls.Name == name {
+				return cls
+			}
 		}
 	}
 	for _, dep := range c.siblingModules {
-		if cls, ok := dep.Classes[name]; ok && cls.Name == name {
-			return cls
-		}
 		for _, cls := range dep.Classes {
-			if cls.Name == name {
+			if cls.Namespace == namespace && cls.Name == name {
 				return cls
 			}
 		}
@@ -544,7 +580,7 @@ func (c *Checker) resolveType(te *ast.TypeExpr) *Type {
 		if len(te.Args) != 0 {
 			c.addError(te.Pos, ErrInvalidTypeArgs, "class type %s.%s does not accept type arguments", te.Qualifier, te.Name)
 		}
-		return QualifiedClassType(cls.Name, te.Qualifier+"."+te.Name)
+		return &Type{Kind: KindClass, Namespace: cls.Namespace, Name: cls.Name, TSName: te.Qualifier + "." + te.Name}
 	}
 	switch te.Name {
 	case "str":
@@ -619,10 +655,8 @@ func (c *Checker) resolveType(te *ast.TypeExpr) *Type {
 			if len(te.Args) != 0 {
 				c.addError(te.Pos, ErrInvalidTypeArgs, "class type %q does not accept type arguments", te.Name)
 			}
-			if tsAlias, aliased := c.checked.ImportedTSNames[te.Name]; aliased {
-				return QualifiedClassType(cls.Name, tsAlias)
-			}
-			return ClassType(cls.Name)
+			tsAlias := c.checked.ImportedTSNames[te.Name]
+			return &Type{Kind: KindClass, Namespace: cls.Namespace, Name: cls.Name, TSName: tsAlias}
 		}
 		c.addError(te.Pos, ErrUnknownType, "unknown type %q", te.Name)
 		return TypeUnknown
@@ -663,8 +697,11 @@ func (c *Checker) checkTopLevelAssign(s *ast.AssignStmt, globalScope *scope) {
 		if declaredType == nil {
 			return
 		}
+		origin := SymbolRef{Namespace: c.checked.Namespace, Name: id.Name}
 		c.checked.Globals[id.Name] = declaredType
 		c.checked.LocalGlobals[id.Name] = declaredType
+		c.checked.GlobalOrigins[id.Name] = origin
+		c.checked.SymbolRefs[id.Name] = origin
 		globalScope.vars[id.Name] = declaredType
 		return
 	}
@@ -678,8 +715,11 @@ func (c *Checker) checkTopLevelAssign(s *ast.AssignStmt, globalScope *scope) {
 		}
 		valType = declaredType
 	}
+	origin := SymbolRef{Namespace: c.checked.Namespace, Name: id.Name}
 	c.checked.Globals[id.Name] = valType
 	c.checked.LocalGlobals[id.Name] = valType
+	c.checked.GlobalOrigins[id.Name] = origin
+	c.checked.SymbolRefs[id.Name] = origin
 	globalScope.vars[id.Name] = valType
 }
 
@@ -1558,7 +1598,12 @@ func (c *Checker) checkAttrExpr(e *ast.AttrExpr, sc *scope) *Type {
 	if nsIdent, ok := e.Object.(*ast.IdentExpr); ok {
 		if dep, isNS := c.checked.NamespaceMap[nsIdent.Name]; isNS {
 			if gt, ok := dep.Globals[e.Attr]; ok {
-				c.checked.NamespaceExprRef[e] = e.Attr
+				origin, hasOrigin := dep.GlobalOrigins[e.Attr]
+				if !hasOrigin {
+					origin = SymbolRef{Namespace: dep.Namespace, Name: e.Attr}
+				}
+				c.checked.NamespaceExprRef[e] = origin.Name
+				c.checked.NamespaceExprRefs[e] = origin
 				return gt
 			}
 			c.addError(e.Pos, ErrUndefinedSymbol, "module %q has no exported variable %q", nsIdent.Name, e.Attr)
@@ -1581,7 +1626,7 @@ func (c *Checker) checkAttrExpr(e *ast.AttrExpr, sc *scope) *Type {
 		c.addError(e.Pos, ErrUnknownField, "type %s has no field %q", objType.String(), e.Attr)
 		return TypeUnknown
 	}
-	cls := c.lookupClassByCanonicalName(objType.Name)
+	cls := c.lookupClass(objType.Namespace, objType.Name)
 	if cls == nil {
 		return TypeUnknown
 	}
@@ -1609,10 +1654,7 @@ func (c *Checker) checkClassConstructorCall(e *ast.CallExpr, cls *ClassInfo, sc 
 			c.checkExpr(kw.Value, sc, nil)
 		}
 	}
-	if tsName != "" {
-		return QualifiedClassType(cls.Name, tsName)
-	}
-	return ClassType(cls.Name)
+	return &Type{Kind: KindClass, Namespace: cls.Namespace, Name: cls.Name, TSName: tsName}
 }
 
 func (c *Checker) checkFuncCall(e *ast.CallExpr, fn *FuncInfo, sc *scope) *Type {
@@ -1643,10 +1685,12 @@ func (c *Checker) checkCallExpr(e *ast.CallExpr, sc *scope, expected *Type) *Typ
 			if dep, isNS := c.checked.NamespaceMap[nsIdent.Name]; isNS {
 				if cls, ok := dep.Classes[attr.Attr]; ok {
 					c.checked.NamespaceExprRef[attr] = cls.Name
+					c.checked.NamespaceExprRefs[attr] = SymbolRef{Namespace: cls.Namespace, Name: cls.Name}
 					return c.checkClassConstructorCall(e, cls, sc, nsIdent.Name+"."+attr.Attr)
 				}
 				if fn, ok := dep.Funcs[attr.Attr]; ok {
 					c.checked.NamespaceExprRef[attr] = fn.Name
+					c.checked.NamespaceExprRefs[attr] = SymbolRef{Namespace: fn.Namespace, Name: fn.Name}
 					return c.checkFuncCall(e, fn, sc)
 				}
 				c.addError(attr.Pos, ErrUndefinedSymbol, "module %q has no exported function or class %q", nsIdent.Name, attr.Attr)

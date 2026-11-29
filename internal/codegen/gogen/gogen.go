@@ -47,6 +47,12 @@ func GenerateBundle(modules []*checker.CheckedModule, pkgName string) (string, e
 	return GenerateBundleWithPrefix(modules, pkgName, "")
 }
 
+type nsGlobalField struct {
+	fieldName string
+	goType    string
+	varName   string
+}
+
 func GenerateBundleWithPrefix(modules []*checker.CheckedModule, pkgName string, helperPrefix string) (string, error) {
 	if pkgName == "" {
 		pkgName = "transpiled"
@@ -58,22 +64,39 @@ func GenerateBundleWithPrefix(modules []*checker.CheckedModule, pkgName string, 
 		imports:      make(map[string]bool),
 	}
 
-	// Emit all structs across modules in topological order
+	var nsOrder []string
+	nsSeen := make(map[string]bool)
+	nsClasses := make(map[string][]*checker.ClassInfo)
+	nsGlobals := make(map[string][]nsGlobalField)
+
+	for _, cm := range modules {
+		if cm.Namespace != "" && !nsSeen[cm.Namespace] {
+			nsSeen[cm.Namespace] = true
+			nsOrder = append(nsOrder, cm.Namespace)
+		}
+	}
+
+	// 1. Emit all structs across modules in topological order
 	for _, cm := range modules {
 		g.cm = cm
 		for _, cls := range cm.ClassOrder {
 			g.emitClass(cls)
 			g.writeLine("")
+			if cls.Namespace != "" {
+				nsClasses[cls.Namespace] = append(nsClasses[cls.Namespace], cls)
+			}
 		}
 	}
 
-	// Emit all top-level globals / constants across modules in topological order
+	// 2. Emit all top-level globals / constants across modules in topological order
 	emittedGlobal := false
 	for _, cm := range modules {
 		g.cm = cm
 		for _, stmt := range cm.Module.Stmts {
 			if assign, ok := stmt.(*ast.AssignStmt); ok {
-				g.emitGlobal(assign)
+				if gf := g.emitGlobal(assign); gf != nil {
+					nsGlobals[cm.Namespace] = append(nsGlobals[cm.Namespace], *gf)
+				}
 				emittedGlobal = true
 			}
 		}
@@ -82,7 +105,44 @@ func GenerateBundleWithPrefix(modules []*checker.CheckedModule, pkgName string, 
 		g.writeLine("")
 	}
 
-	// Emit all functions across modules in topological order
+	// 3. Emit namespace carrier structs, singleton values, and 0-arg struct constructors
+	for _, ns := range nsOrder {
+		carrierType := goNamespaceCarrierType(ns)
+		exportedNS := toExportedGoName(ns)
+		gfs := nsGlobals[ns]
+		if len(gfs) == 0 {
+			g.writeLine(fmt.Sprintf("type %s struct{}", carrierType))
+			g.writeLine(fmt.Sprintf("var %s = %s{}", exportedNS, carrierType))
+		} else {
+			g.writeLine(fmt.Sprintf("type %s struct {", carrierType))
+			g.indent++
+			for _, gf := range gfs {
+				g.writeLine(fmt.Sprintf("%s %s", gf.fieldName, gf.goType))
+			}
+			g.indent--
+			g.writeLine("}")
+			g.writeLine(fmt.Sprintf("var %s = %s{", exportedNS, carrierType))
+			g.indent++
+			for _, gf := range gfs {
+				g.writeLine(fmt.Sprintf("%s: %s,", gf.fieldName, gf.varName))
+			}
+			g.indent--
+			g.writeLine("}")
+		}
+		g.writeLine("")
+
+		for _, cls := range nsClasses[ns] {
+			structType := goClassTypeName(cls.Namespace, cls.Name)
+			g.writeLine(fmt.Sprintf("func (%s) %s() %s {", carrierType, toExportedGoName(cls.Name), structType))
+			g.indent++
+			g.writeLine(fmt.Sprintf("return %s{}", structType))
+			g.indent--
+			g.writeLine("}")
+			g.writeLine("")
+		}
+	}
+
+	// 4. Emit all functions (and namespaced methods) across modules in topological order
 	for _, cm := range modules {
 		g.cm = cm
 		for _, fn := range cm.FuncOrder {
@@ -194,6 +254,24 @@ func toLocalGoName(name string) string {
 	return res
 }
 
+func goNamespaceCarrierType(ns string) string {
+	return "_ns_" + toLocalGoName(ns)
+}
+
+func goClassTypeName(ns, name string) string {
+	if ns == "" {
+		return toExportedGoName(name)
+	}
+	return toExportedGoName(ns) + toExportedGoName(name)
+}
+
+func goGlobalInternalName(ns, name string) string {
+	if ns == "" {
+		return toExportedGoName(name)
+	}
+	return fmt.Sprintf("_ns_%s_%s", toLocalGoName(ns), toExportedGoName(name))
+}
+
 func (g *Generator) goType(t *checker.Type) string {
 	if t == nil {
 		return "any"
@@ -224,7 +302,7 @@ func (g *Generator) goType(t *checker.Type) string {
 		}
 		return "(" + strings.Join(parts, ", ") + ")"
 	case checker.KindClass:
-		return toExportedGoName(t.Name)
+		return goClassTypeName(t.Namespace, t.Name)
 	case checker.KindOptional:
 		return "*" + g.goType(t.ElemType)
 	default:
@@ -233,7 +311,7 @@ func (g *Generator) goType(t *checker.Type) string {
 }
 
 func (g *Generator) emitClass(cls *checker.ClassInfo) {
-	g.writeLine(fmt.Sprintf("type %s struct {", toExportedGoName(cls.Name)))
+	g.writeLine(fmt.Sprintf("type %s struct {", goClassTypeName(cls.Namespace, cls.Name)))
 	g.indent++
 	for _, f := range cls.Fields {
 		g.writeLine(fmt.Sprintf("%s %s", toExportedGoName(f.Name), g.goType(f.Type)))
@@ -242,25 +320,34 @@ func (g *Generator) emitClass(cls *checker.ClassInfo) {
 	g.writeLine("}")
 }
 
-func (g *Generator) emitGlobal(s *ast.AssignStmt) {
+func (g *Generator) emitGlobal(s *ast.AssignStmt) *nsGlobalField {
 	id, ok := s.Target.(*ast.IdentExpr)
 	if !ok {
-		return
+		return nil
 	}
-	name := toExportedGoName(id.Name)
+	ns := g.cm.Namespace
+	varName := goGlobalInternalName(ns, id.Name)
 	t := g.cm.Globals[id.Name]
+	goT := g.goType(t)
 
 	if s.Value == nil {
-		g.writeLine(fmt.Sprintf("var %s %s", name, g.goType(t)))
-		return
-	}
-
-	valCode := g.emitExpr(s.Value, t)
-	if isGoConstExpr(s.Value, t) {
-		g.writeLine(fmt.Sprintf("const %s %s = %s", name, g.goType(t), valCode))
+		g.writeLine(fmt.Sprintf("var %s %s", varName, goT))
 	} else {
-		g.writeLine(fmt.Sprintf("var %s = %s", name, valCode))
+		valCode := g.emitExpr(s.Value, t)
+		if isGoConstExpr(s.Value, t) {
+			g.writeLine(fmt.Sprintf("const %s %s = %s", varName, goT, valCode))
+		} else {
+			g.writeLine(fmt.Sprintf("var %s = %s", varName, valCode))
+		}
 	}
+	if ns != "" {
+		return &nsGlobalField{
+			fieldName: toExportedGoName(id.Name),
+			goType:    goT,
+			varName:   varName,
+		}
+	}
+	return nil
 }
 
 func isGoConstExpr(expr ast.Expr, t *checker.Type) bool {
@@ -297,7 +384,11 @@ func (g *Generator) emitFunc(fn *checker.FuncInfo) {
 		retSig = " " + g.goType(fn.ReturnType)
 	}
 
-	g.writeLine(fmt.Sprintf("func %s(%s)%s {", toExportedGoName(fn.Name), strings.Join(params, ", "), retSig))
+	if fn.Namespace != "" {
+		g.writeLine(fmt.Sprintf("func (%s) %s(%s)%s {", goNamespaceCarrierType(fn.Namespace), toExportedGoName(fn.Name), strings.Join(params, ", "), retSig))
+	} else {
+		g.writeLine(fmt.Sprintf("func %s(%s)%s {", toExportedGoName(fn.Name), strings.Join(params, ", "), retSig))
+	}
 	g.indent++
 
 	for _, hv := range g.cm.HoistedVars[fn.Decl] {
@@ -660,6 +751,9 @@ func (g *Generator) emitExprCore(expr ast.Expr, expected *checker.Type) string {
 		if g.localVars[e.Name] {
 			return toLocalGoName(e.Name)
 		}
+		if ref, ok := g.cm.SymbolRefs[e.Name]; ok {
+			return goGlobalInternalName(ref.Namespace, ref.Name)
+		}
 		if orig, ok := g.cm.OrigSymbolNames[e.Name]; ok {
 			return toExportedGoName(orig)
 		}
@@ -733,6 +827,9 @@ func (g *Generator) emitExprCore(expr ast.Expr, expected *checker.Type) string {
 		return g.emitBinaryExpr(e)
 
 	case *ast.AttrExpr:
+		if ref, ok := g.cm.NamespaceExprRefs[e]; ok {
+			return goGlobalInternalName(ref.Namespace, ref.Name)
+		}
 		if orig, ok := g.cm.NamespaceExprRef[e]; ok {
 			return toExportedGoName(orig)
 		}
@@ -972,7 +1069,17 @@ func (g *Generator) emitBinaryExpr(e *ast.BinaryExpr) string {
 	return fmt.Sprintf("(%s %s %s)", lCode, e.Op, rCode)
 }
 
+func goFuncCallTarget(ns, name string) string {
+	if ns == "" {
+		return toExportedGoName(name)
+	}
+	return toExportedGoName(ns) + "." + toExportedGoName(name)
+}
+
 func (g *Generator) emitClassLiteral(e *ast.CallExpr, cls *checker.ClassInfo) string {
+	if cls.Namespace != "" && len(e.Args) == 0 && len(e.KwArgs) == 0 {
+		return fmt.Sprintf("%s.%s()", toExportedGoName(cls.Namespace), toExportedGoName(cls.Name))
+	}
 	var fields []string
 	if len(e.Args) > 0 {
 		for i, a := range e.Args {
@@ -984,7 +1091,7 @@ func (g *Generator) emitClassLiteral(e *ast.CallExpr, cls *checker.ClassInfo) st
 			fields = append(fields, fmt.Sprintf("%s: %s", toExportedGoName(fi.Name), g.emitExpr(kw.Value, fi.Type)))
 		}
 	}
-	return fmt.Sprintf("%s{%s}", toExportedGoName(cls.Name), strings.Join(fields, ", "))
+	return fmt.Sprintf("%s{%s}", goClassTypeName(cls.Namespace, cls.Name), strings.Join(fields, ", "))
 }
 
 func (g *Generator) emitCallExpr(e *ast.CallExpr, expected *checker.Type) string {
@@ -1004,7 +1111,7 @@ func (g *Generator) emitCallExpr(e *ast.CallExpr, expected *checker.Type) string
 						}
 						args[i] = g.emitExpr(a, pt)
 					}
-					return fmt.Sprintf("%s(%s)", toExportedGoName(fn.Name), strings.Join(args, ", "))
+					return fmt.Sprintf("%s(%s)", goFuncCallTarget(fn.Namespace, fn.Name), strings.Join(args, ", "))
 				}
 			}
 		}
@@ -1195,6 +1302,12 @@ func (g *Generator) emitCallExpr(e *ast.CallExpr, expected *checker.Type) string
 			pt = fn.Params[i].Type
 		}
 		args[i] = g.emitExpr(a, pt)
+	}
+	if fn != nil {
+		return fmt.Sprintf("%s(%s)", goFuncCallTarget(fn.Namespace, fn.Name), strings.Join(args, ", "))
+	}
+	if ref, ok := g.cm.SymbolRefs[id.Name]; ok {
+		return fmt.Sprintf("%s(%s)", goFuncCallTarget(ref.Namespace, ref.Name), strings.Join(args, ", "))
 	}
 	targetName := id.Name
 	if orig, ok := g.cm.OrigSymbolNames[id.Name]; ok {

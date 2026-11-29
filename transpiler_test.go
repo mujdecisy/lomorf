@@ -1015,13 +1015,17 @@ console.log(collect_ids(root, "n2").join(","));
 
 	assertDirCheckCode("reject_parent_dir_import", map[string]string{
 		"models.py":     "X: int = 1\n",
-		"sub/client.py": "from ..models import X\ndef f() -> int:\n    return X\n",
-	}, "sub", checker.ErrNoImports)
-
-	assertDirCheckCode("reject_subdir_import", map[string]string{
-		"sub/models.py": "X: int = 1\n",
-		"client.py":     "from sub.models import X\ndef f() -> int:\n    return X\n",
+		"sub/client.py": "from ...models import X\ndef f() -> int:\n    return X\n",
 	}, "", checker.ErrNoImports)
+
+	assertDirCheckCode("reject_escape_root_from_root", map[string]string{
+		"client.py": "from ..outside import X\ndef f() -> int:\n    return X\n",
+	}, "", checker.ErrNoImports)
+
+	assertDirCheckCode("reject_deep_nested_subfolder", map[string]string{
+		"sub/deep/models.py": "X: int = 1\n",
+		"client.py":          "def f() -> int:\n    return 1\n",
+	}, "", checker.ErrUnsupportedConstruct)
 
 	assertDirCheckCode("reject_missing_sibling", map[string]string{
 		"client.py": "from nonexistent import X\ndef f() -> int:\n    return 1\n",
@@ -1154,5 +1158,99 @@ console.log(JSON.stringify(plan_zone_work_orders("eq_root", equipment, orders)))
 	}
 	if tsOut != want {
 		t.Errorf("TS test4 mismatch:\n  got:  %s\n  want: %s", tsOut, want)
+	}
+}
+
+func TestSubfolderNamespacesParity(t *testing.T) {
+	test5Dir := filepath.Join("tests", "py", "test5")
+	res, err := transpiler.TranspileDir(test5Dir, "", "", transpiler.Options{
+		GoPackage: "test5",
+		EmitGo:    true,
+		EmitTS:    true,
+	})
+	if err != nil {
+		t.Fatalf("failed to transpile tests/py/test5: %v", err)
+	}
+
+	tmpDir := t.TempDir()
+
+	// 1. Python 3 native execution
+	pyRunner := `
+import sys
+sys.path.insert(0, "tests/py/test5")
+import billing, inventory, checkout
+
+b = billing.Item()
+b.id = "sku1"
+b.price = 100
+inv = inventory.Item()
+inv.id = "sku1"
+inv.quantity = 4
+r1 = checkout.process_order("sku1", 100, 5)
+print(f"{billing.total_with_tax(b)},{inventory.needs_restock(inv)},{billing.TAX_RATE},{r1[0]},{r1[1]}")
+`
+	pyCmd := exec.Command("python3", "-B", "-c", pyRunner)
+	pyOutBytes, err := pyCmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("Python test5 run failed: %v\n%s", err, string(pyOutBytes))
+	}
+	pyOut := strings.ToLower(strings.TrimSpace(string(pyOutBytes)))
+
+	// 2. Go execution (calling both top-level ProcessOrder and namespaced Billing.* / Inventory.*)
+	goDir := filepath.Join(tmpDir, "go_t5")
+	_ = os.MkdirAll(filepath.Join(goDir, "test5"), 0o755)
+	_ = os.WriteFile(filepath.Join(goDir, "go.mod"), []byte("module t5_e2e\n\ngo 1.25.1\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(goDir, "test5", "test5.go"), []byte(res.GoCode), 0o644)
+	goMain := `package main
+import (
+	"fmt"
+	"t5_e2e/test5"
+)
+func main() {
+	var b test5.BillingItem = test5.Billing.Item()
+	b.Id = "sku1"
+	b.Price = 100
+	var inv test5.InventoryItem = test5.Inventory.Item()
+	inv.Id = "sku1"
+	inv.Quantity = 4
+	tot, restock := test5.ProcessOrder("sku1", 100, 5)
+	fmt.Printf("%d,%v,%d,%d,%v\n", test5.Billing.TotalWithTax(b), test5.Inventory.NeedsRestock(inv), test5.Billing.TAXRATE, tot, restock)
+}
+`
+	_ = os.WriteFile(filepath.Join(goDir, "main.go"), []byte(goMain), 0o644)
+	goCmd := exec.Command("go", "run", ".")
+	goCmd.Dir = goDir
+	goOutBytes, err := goCmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("Go test5 run failed: %v\n%s\n%s", err, string(goOutBytes), res.GoCode)
+	}
+	goOut := strings.TrimSpace(string(goOutBytes))
+
+	// 3. TypeScript execution in Node 24 (using billing.Item & inventory.Item types + runtime namespaces)
+	tsDir := filepath.Join(tmpDir, "ts_t5")
+	_ = os.MkdirAll(tsDir, 0o755)
+	_ = os.WriteFile(filepath.Join(tsDir, "test5.ts"), []byte(res.TSCode), 0o644)
+	tsMain := `import { billing, inventory, process_order } from "./test5.ts";
+const b: billing.Item = billing.Item();
+b.id = "sku1";
+b.price = 100;
+const inv: inventory.Item = inventory.Item();
+inv.id = "sku1";
+inv.quantity = 4;
+const [tot, restock] = process_order("sku1", 100, 5);
+console.log([billing.total_with_tax(b), inventory.needs_restock(inv), billing.TAX_RATE, tot, restock].join(","));
+`
+	_ = os.WriteFile(filepath.Join(tsDir, "main.ts"), []byte(tsMain), 0o644)
+	nodeCmd := exec.Command("node", "main.ts")
+	nodeCmd.Dir = tsDir
+	tsOutBytes, err := nodeCmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("TS test5 run failed: %v\n%s\n%s", err, string(tsOutBytes), res.TSCode)
+	}
+	tsOut := strings.TrimSpace(string(tsOutBytes))
+
+	want := "120,true,20,120,true"
+	if pyOut != want || goOut != want || tsOut != want {
+		t.Fatalf("3-way parity mismatch (want %q):\n  py: %s\n  go: %s\n  ts: %s", want, pyOut, goOut, tsOut)
 	}
 }
