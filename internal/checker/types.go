@@ -22,7 +22,8 @@ const (
 
 type Type struct {
 	Kind      TypeKind
-	Name      string  // for KindClass
+	Name      string  // canonical name for KindClass
+	TSName    string  // optional local/qualified TS name override for imported classes
 	ElemType  *Type   // for KindList, KindSet, KindOptional
 	ElemTypes []*Type // for KindTuple
 	KeyType   *Type   // for KindDict
@@ -53,6 +54,10 @@ func DictOf(key, val *Type) *Type {
 
 func ClassType(name string) *Type {
 	return &Type{Kind: KindClass, Name: name}
+}
+
+func QualifiedClassType(canonicalName, tsName string) *Type {
+	return &Type{Kind: KindClass, Name: canonicalName, TSName: tsName}
 }
 
 func OptionalOf(elem *Type) *Type {

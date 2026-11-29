@@ -9,6 +9,8 @@ import (
 	"testing"
 
 	"github.com/mujdecisy/lomorf/internal/checker"
+	"github.com/mujdecisy/lomorf/internal/codegen/gogen"
+	"github.com/mujdecisy/lomorf/internal/codegen/tsgen"
 	"github.com/mujdecisy/lomorf/internal/transpiler"
 )
 
@@ -215,24 +217,46 @@ def f() -> int:
     x = 10
     return x
 `, checker.ErrMissingTypeAnnot)
+
+	assertValidationCode(t, "reject_class_init_with_kwargs", `
+class Item:
+    id: str
+
+def f() -> Item:
+    return Item(id="x")
+`, checker.ErrInvalidCall)
+
+	assertValidationCode(t, "reject_class_init_with_positional_args", `
+class Item:
+    id: str
+
+def f() -> Item:
+    return Item("x")
+`, checker.ErrInvalidCall)
 }
 
 func TestEndToEndParityTestPy(t *testing.T) {
-	res, err := transpiler.TranspileFile(filepath.Join("tests", "py", "test.py"), "", transpiler.Options{
+	res, err := transpiler.TranspileDir(filepath.Join("tests", "py", "test1"), "", "", transpiler.Options{
 		GoPackage: "plantquery",
 		EmitGo:    true,
 		EmitTS:    true,
 	})
 	if err != nil {
-		t.Fatalf("failed to transpile tests/py/test.py: %v", err)
+		t.Fatalf("failed to transpile tests/py/test1: %v", err)
 	}
 
-	// Ensure no comments were emitted in transpiled Go or TS output
-	if strings.Contains(res.GoCode, "//") {
-		t.Errorf("generated Go code should not contain comments:\n%s", res.GoCode)
+	// Ensure generated disclaimer header is present and no Python source comments leaked
+	if !strings.HasPrefix(res.GoCode, gogen.GeneratedHeader) {
+		t.Errorf("generated Go code missing lomorf disclaimer header:\n%s", res.GoCode)
 	}
-	if strings.Contains(res.TSCode, "//") {
-		t.Errorf("generated TS code should not contain comments:\n%s", res.TSCode)
+	if !strings.HasPrefix(res.TSCode, tsgen.GeneratedHeader) {
+		t.Errorf("generated TS code missing lomorf disclaimer header:\n%s", res.TSCode)
+	}
+	if strings.Contains(strings.TrimPrefix(res.GoCode, gogen.GeneratedHeader), "//") {
+		t.Errorf("generated Go body should not contain source comments:\n%s", res.GoCode)
+	}
+	if strings.Contains(strings.TrimPrefix(res.TSCode, tsgen.GeneratedHeader), "//") {
+		t.Errorf("generated TS body should not contain source comments:\n%s", res.TSCode)
 	}
 
 	tmpDir := t.TempDir()
@@ -240,7 +264,7 @@ func TestEndToEndParityTestPy(t *testing.T) {
 	// 1. Run Python reference implementation
 	pyRunner := `
 import json, sys
-sys.path.insert(0, "tests/py")
+sys.path.insert(0, "tests/py/test1")
 import test
 
 def make(cls, **kw):
@@ -807,5 +831,328 @@ console.log(out);
 
 	if goOut != tsOut || goOut == "" {
 		t.Fatalf("Go and TS FFT outputs differ:\n  Go: %s\n  TS: %s", goOut, tsOut)
+	}
+}
+
+func TestSameFolderImportsParityAndChecks(t *testing.T) {
+	// 1. End-to-end parity with transitive sibling imports: service.py -> helpers.py -> models.py
+	srcDir := t.TempDir()
+
+	modelsPy := `
+class Node:
+    id: str
+    parent_id: str | None
+
+ROOT_TAG: str = "root"
+`
+	helpersPy := `
+from models import Node, ROOT_TAG
+
+def is_root(node: Node) -> bool:
+    return node.parent_id is None
+
+def make_child(id: str, parent: Node) -> Node:
+    pid: str | None = parent.id
+    child: Node = Node()
+    child.id = id
+    child.parent_id = pid
+    return child
+
+def root_label() -> str:
+    return ROOT_TAG
+`
+	servicePy := `
+from models import Node as TreeNode
+import helpers
+from .helpers import make_child
+
+def collect_ids(root: TreeNode, child_id: str) -> list[str]:
+    child: TreeNode = make_child(child_id, root)
+    seen: set[str] = {root.id}
+    out: list[str] = [helpers.root_label(), root.id]
+    if helpers.is_root(root) and child.id not in seen:
+        seen.add(child.id)
+        out.append(child.id)
+    if child.parent_id is not None:
+        out.append(child.parent_id)
+    return out
+`
+	if err := os.WriteFile(filepath.Join(srcDir, "models.py"), []byte(modelsPy), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(srcDir, "helpers.py"), []byte(helpersPy), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	servicePath := filepath.Join(srcDir, "service.py")
+	if err := os.WriteFile(servicePath, []byte(servicePy), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Passing an individual file to CheckDir must be rejected
+	if _, err := transpiler.CheckDir(servicePath); err == nil {
+		t.Fatalf("expected CheckDir to reject individual file path")
+	}
+
+	// CheckDir on the folder must pass and return all 3 modules in topological order
+	mods, err := transpiler.CheckDir(srcDir)
+	if err != nil {
+		t.Fatalf("CheckDir failed on valid same-folder imports: %v", err)
+	}
+	if len(mods) != 3 {
+		t.Fatalf("expected 3 modules, got %d", len(mods))
+	}
+
+	// Transpile entire folder into ONE Go file and ONE TS file
+	outBase := t.TempDir()
+	goPkgDir := filepath.Join(outBase, "go_e2e", "svc")
+	goBundleFile := filepath.Join(goPkgDir, "bundle.go")
+	tsOutDir := filepath.Join(outBase, "ts_e2e")
+	tsBundleFile := filepath.Join(tsOutDir, "bundle.ts")
+
+	res, err := transpiler.TranspileDir(srcDir, goBundleFile, tsBundleFile, transpiler.Options{
+		GoPackage: "svc",
+		EmitGo:    true,
+		EmitTS:    true,
+	})
+	if err != nil {
+		t.Fatalf("TranspileDir failed: %v", err)
+	}
+	if !strings.HasPrefix(res.GoCode, gogen.GeneratedHeader) || !strings.HasPrefix(res.TSCode, tsgen.GeneratedHeader) {
+		t.Fatalf("expected generated disclaimer header in both Go and TS bundles")
+	}
+
+	// Verify ONLY ONE output file was created per language
+	goEntries, _ := os.ReadDir(goPkgDir)
+	if len(goEntries) != 1 || goEntries[0].Name() != "bundle.go" {
+		t.Fatalf("expected exactly 1 Go output file, got %d", len(goEntries))
+	}
+	tsEntries, _ := os.ReadDir(tsOutDir)
+	if len(tsEntries) != 1 || tsEntries[0].Name() != "bundle.ts" {
+		t.Fatalf("expected exactly 1 TS output file, got %d", len(tsEntries))
+	}
+
+	if err := os.WriteFile(filepath.Join(outBase, "go_e2e", "go.mod"), []byte("module svc_e2e\n\ngo 1.25.1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	goMain := `package main
+import (
+	"fmt"
+	"strings"
+	"svc_e2e/svc"
+)
+func main() {
+	root := svc.Node{Id: "n1", ParentId: nil}
+	res := svc.CollectIds(root, "n2")
+	fmt.Println(strings.Join(res, ","))
+}
+`
+	if err := os.WriteFile(filepath.Join(outBase, "go_e2e", "main.go"), []byte(goMain), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	goCmd := exec.Command("go", "run", ".")
+	goCmd.Dir = filepath.Join(outBase, "go_e2e")
+	goOutBytes, err := goCmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("compiled Go bundle failed: %v\n%s\n%s", err, string(goOutBytes), res.GoCode)
+	}
+	goOut := strings.TrimSpace(string(goOutBytes))
+
+	tsMain := `import { collect_ids } from "./bundle.ts";
+const root = { id: "n1", parent_id: null };
+console.log(collect_ids(root, "n2").join(","));
+`
+	if err := os.WriteFile(filepath.Join(tsOutDir, "main.ts"), []byte(tsMain), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	nodeCmd := exec.Command("node", "main.ts")
+	nodeCmd.Dir = tsOutDir
+	tsOutBytes, err := nodeCmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("Node TS bundle run failed: %v\n%s\n%s", err, string(tsOutBytes), res.TSCode)
+	}
+	tsOut := strings.TrimSpace(string(tsOutBytes))
+
+	expected := "root,n1,n2,n1"
+	if goOut != expected {
+		t.Errorf("Go output mismatch: got %q, want %q", goOut, expected)
+	}
+	if tsOut != expected {
+		t.Errorf("TS output mismatch: got %q, want %q", tsOut, expected)
+	}
+
+	// 2. Negative tests for forbidden import patterns & cross-file collisions
+	assertDirCheckCode := func(name string, files map[string]string, checkSubdir string, wantCode checker.ErrorCode) {
+		t.Helper()
+		t.Run(name, func(t *testing.T) {
+			d := t.TempDir()
+			for rel, content := range files {
+				p := filepath.Join(d, rel)
+				_ = os.MkdirAll(filepath.Dir(p), 0o755)
+				if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			targetDir := d
+			if checkSubdir != "" {
+				targetDir = filepath.Join(d, checkSubdir)
+			}
+			_, err := transpiler.CheckDir(targetDir)
+			if err == nil {
+				t.Fatalf("expected error %s, got nil", wantCode)
+			}
+			var ve *checker.ValidationError
+			if !errors.As(err, &ve) {
+				t.Fatalf("expected ValidationError, got %T: %v", err, err)
+			}
+			for _, diag := range ve.Diagnostics {
+				if diag.Code == wantCode {
+					return
+				}
+			}
+			t.Fatalf("expected code %s, got:\n%s", wantCode, ve.Error())
+		})
+	}
+
+	assertDirCheckCode("reject_parent_dir_import", map[string]string{
+		"models.py":     "X: int = 1\n",
+		"sub/client.py": "from ..models import X\ndef f() -> int:\n    return X\n",
+	}, "sub", checker.ErrNoImports)
+
+	assertDirCheckCode("reject_subdir_import", map[string]string{
+		"sub/models.py": "X: int = 1\n",
+		"client.py":     "from sub.models import X\ndef f() -> int:\n    return X\n",
+	}, "", checker.ErrNoImports)
+
+	assertDirCheckCode("reject_missing_sibling", map[string]string{
+		"client.py": "from nonexistent import X\ndef f() -> int:\n    return 1\n",
+	}, "", checker.ErrNoImports)
+
+	assertDirCheckCode("reject_missing_symbol_in_sibling", map[string]string{
+		"models.py": "X: int = 1\n",
+		"client.py": "from models import Y\ndef f() -> int:\n    return 1\n",
+	}, "", checker.ErrUndefinedSymbol)
+
+	assertDirCheckCode("reject_wildcard_import", map[string]string{
+		"models.py": "X: int = 1\n",
+		"client.py": "from models import *\ndef f() -> int:\n    return 1\n",
+	}, "", checker.ErrUnsupportedConstruct)
+
+	assertDirCheckCode("reject_circular_import", map[string]string{
+		"a.py": "from b import fb\ndef fa() -> int:\n    return fb()\n",
+		"b.py": "from a import fa\ndef fb() -> int:\n    return fa()\n",
+	}, "", checker.ErrCircularImport)
+
+	assertDirCheckCode("reject_sibling_symbol_collision", map[string]string{
+		"models.py": "def helper() -> int:\n    return 1\n",
+		"client.py": "import models\ndef helper() -> int:\n    return models.helper()\n",
+	}, "", checker.ErrDuplicateDecl)
+
+	assertDirCheckCode("reject_unrelated_files_symbol_collision_in_same_folder", map[string]string{
+		"a.py": "class Thing:\n    id: str\n",
+		"b.py": "class Thing:\n    name: str\n",
+	}, "", checker.ErrDuplicateDecl)
+}
+
+func TestEndToEndParityTest4MultiFileFolder(t *testing.T) {
+	test4Dir := filepath.Join("tests", "py", "test4")
+	res, err := transpiler.TranspileDir(test4Dir, "", "", transpiler.Options{
+		GoPackage: "test4",
+		EmitGo:    true,
+		EmitTS:    true,
+	})
+	if err != nil {
+		t.Fatalf("failed to transpile tests/py/test4: %v", err)
+	}
+	if len(res.Modules) != 4 {
+		t.Fatalf("expected 4 bundled modules in test4, got %d", len(res.Modules))
+	}
+
+	tmpDir := t.TempDir()
+
+	// 1. Go execution
+	goDir := filepath.Join(tmpDir, "go_t4")
+	_ = os.MkdirAll(filepath.Join(goDir, "test4"), 0o755)
+	_ = os.WriteFile(filepath.Join(goDir, "go.mod"), []byte("module t4_e2e\n\ngo 1.25.1\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(goDir, "test4", "test4.go"), []byte(res.GoCode), 0o644)
+	goMain := `package main
+import (
+	"encoding/json"
+	"fmt"
+	"t4_e2e/test4"
+)
+func sp(s string) *string { return &s }
+type outItem struct {
+	OrderId     string ` + "`json:\"order_id\"`" + `
+	EquipmentId string ` + "`json:\"equipment_id\"`" + `
+	Score       int    ` + "`json:\"score\"`" + `
+	Escalated   bool   ` + "`json:\"escalated\"`" + `
+}
+func main() {
+	equipment := []test4.Equipment{
+		{Id: "eq_root", ZoneId: "z1", ParentId: nil, Criticality: 4},
+		{Id: "eq_pump", ZoneId: "z1", ParentId: sp("eq_root"), Criticality: 8},
+		{Id: "eq_motor", ZoneId: "z1", ParentId: sp("eq_pump"), Criticality: 10},
+		{Id: "eq_other", ZoneId: "z2", ParentId: nil, Criticality: 10},
+	}
+	orders := []test4.WorkOrder{
+		{Id: "wo1", EquipmentId: "eq_root", Severity: 3, Status: test4.STATUSOPEN},
+		{Id: "wo2", EquipmentId: "eq_pump", Severity: 4, Status: test4.STATUSOPEN},
+		{Id: "wo3", EquipmentId: "eq_motor", Severity: 5, Status: test4.STATUSOPEN},
+		{Id: "wo4", EquipmentId: "eq_motor", Severity: 9, Status: test4.STATUSDONE},
+		{Id: "wo5", EquipmentId: "eq_other", Severity: 9, Status: test4.STATUSOPEN},
+	}
+	planned := test4.PlanZoneWorkOrders("eq_root", equipment, orders)
+	out := make([]outItem, len(planned))
+	for i, p := range planned {
+		out[i] = outItem{OrderId: p.OrderId, EquipmentId: p.EquipmentId, Score: p.Score, Escalated: p.Escalated}
+	}
+	b, _ := json.Marshal(out)
+	fmt.Println(string(b))
+}
+`
+	_ = os.WriteFile(filepath.Join(goDir, "main.go"), []byte(goMain), 0o644)
+	goCmd := exec.Command("go", "run", ".")
+	goCmd.Dir = goDir
+	goOutBytes, err := goCmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("Go test4 run failed: %v\n%s", err, string(goOutBytes))
+	}
+	goOut := strings.TrimSpace(string(goOutBytes))
+
+	// 2. TypeScript execution
+	tsDir := filepath.Join(tmpDir, "ts_t4")
+	_ = os.MkdirAll(tsDir, 0o755)
+	_ = os.WriteFile(filepath.Join(tsDir, "test4.ts"), []byte(res.TSCode), 0o644)
+	tsMain := `import { plan_zone_work_orders, STATUS_OPEN, STATUS_DONE } from "./test4.ts";
+const equipment = [
+  { id: "eq_root", zone_id: "z1", parent_id: null, criticality: 4 },
+  { id: "eq_pump", zone_id: "z1", parent_id: "eq_root", criticality: 8 },
+  { id: "eq_motor", zone_id: "z1", parent_id: "eq_pump", criticality: 10 },
+  { id: "eq_other", zone_id: "z2", parent_id: null, criticality: 10 },
+];
+const orders = [
+  { id: "wo1", equipment_id: "eq_root", severity: 3, status: STATUS_OPEN },
+  { id: "wo2", equipment_id: "eq_pump", severity: 4, status: STATUS_OPEN },
+  { id: "wo3", equipment_id: "eq_motor", severity: 5, status: STATUS_OPEN },
+  { id: "wo4", equipment_id: "eq_motor", severity: 9, status: STATUS_DONE },
+  { id: "wo5", equipment_id: "eq_other", severity: 9, status: STATUS_OPEN },
+];
+console.log(JSON.stringify(plan_zone_work_orders("eq_root", equipment, orders)));
+`
+	_ = os.WriteFile(filepath.Join(tsDir, "main.ts"), []byte(tsMain), 0o644)
+	nodeCmd := exec.Command("node", "main.ts")
+	nodeCmd.Dir = tsDir
+	tsOutBytes, err := nodeCmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("TS test4 run failed: %v\n%s", err, string(tsOutBytes))
+	}
+	tsOut := strings.TrimSpace(string(tsOutBytes))
+
+	want := `[{"order_id":"wo1","equipment_id":"eq_root","score":50,"escalated":false},{"order_id":"wo2","equipment_id":"eq_pump","score":84,"escalated":true},{"order_id":"wo3","equipment_id":"eq_motor","score":108,"escalated":true}]`
+	if goOut != want {
+		t.Errorf("Go test4 mismatch:\n  got:  %s\n  want: %s", goOut, want)
+	}
+	if tsOut != want {
+		t.Errorf("TS test4 mismatch:\n  got:  %s\n  want: %s", tsOut, want)
 	}
 }

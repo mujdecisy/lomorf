@@ -11,6 +11,7 @@ type ErrorCode string
 
 const (
 	ErrNoImports            ErrorCode = "NO_IMPORTS"
+	ErrCircularImport       ErrorCode = "CIRCULAR_IMPORT"
 	ErrForbiddenBuiltin     ErrorCode = "FORBIDDEN_BUILTIN"
 	ErrUnsupportedConstruct ErrorCode = "UNSUPPORTED_CONSTRUCT"
 	ErrMissingTypeAnnot     ErrorCode = "MISSING_TYPE_ANNOTATION"

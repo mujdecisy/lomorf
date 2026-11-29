@@ -21,23 +21,31 @@ type Module struct {
 	Stmts    []Stmt
 }
 
-// TypeExpr represents a syntactic type annotation like `str`, `list[Task]`, `dict[str, list[str]]`, or `Asset | None`.
+// TypeExpr represents a syntactic type annotation like `str`, `list[Task]`, `models.Asset`, or `Asset | None`.
 type TypeExpr struct {
-	Pos   lexer.Position
-	Name  string
-	Args  []*TypeExpr
-	Union []*TypeExpr // non-empty for union types like `A | B`
+	Pos       lexer.Position
+	Qualifier string // optional module qualifier for `mod.ClassName`
+	Name      string
+	Args      []*TypeExpr
+	Union     []*TypeExpr // non-empty for union types like `A | B`
 }
 
 func (t *TypeExpr) Position() lexer.Position { return t.Pos }
 
 // --- Statements ---
 
+type ImportItem struct {
+	Pos   lexer.Position
+	Name  string
+	Alias string // empty if no `as` alias
+}
+
 type ImportStmt struct {
-	Pos    lexer.Position
-	Module string
-	Names  []string
-	IsFrom bool
+	Pos          lexer.Position
+	Module       string       // for `from mod import ...`; empty for bare `import a, b` or `from . import a`
+	RelativeDots int          // number of leading dots in `from .mod import ...`
+	Items        []ImportItem // imported module names (for `import`) or symbol names (for `from ... import`)
+	IsFrom       bool
 }
 
 func (s *ImportStmt) Position() lexer.Position { return s.Pos }

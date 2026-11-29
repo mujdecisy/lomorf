@@ -1,6 +1,6 @@
 # lomorf
 
-Validate and transpile strictly-typed, library-free Python files into **Go** and **TypeScript**.
+Validate and transpile a folder of strictly-typed Python files (with optional same-folder sibling imports) into **one single Go file** and/or **one single TypeScript file**.
 
 ## Installation
 
@@ -20,35 +20,33 @@ go build -o lomorf .
 
 ## Usage
 
-`lomorf` supports both subcommand style (`lomorf check ...`, `lomorf transpile ...`) and flag style (`lomorf -mode check ...`, `lomorf -mode transpile ...`).
+`lomorf` only accepts a **folder** as input (`-in <input-folder>`). All `.py` files in the folder are validated together and bundled into a single `.go` file and/or a single `.ts` file, each prefixed with a generated-by-lomorf do-not-edit header.
+
+Both subcommand style (`lomorf check ...`, `lomorf transpile ...`) and flag style (`lomorf -mode check ...`, `lomorf -mode transpile ...`) are supported.
 
 ### 1. Check Mode (Syntax, Formatting & Mandatory Rules)
 
-Validates indentation/syntax, ensures no libraries/imports are used, verifies mandatory type annotations (classes, parameters, returns, globals, locals), and checks all static transpilation rules without writing any files.
+Validates indentation/syntax, ensures only sibling `.py` files in the same folder are imported (no external/stdlib/parent/subdirectory/wildcard/circular imports), verifies mandatory type annotations (classes, parameters, returns, globals, locals), checks for cross-file symbol collisions, and enforces all static transpilation rules without writing any files.
 
 ```bash
-# Check a single file
-lomorf check -in tests/py/test.py
-lomorf -mode check -in tests/py/test.py
-
-# Check all .py files in a directory
-lomorf check -in tests/py
+lomorf check -in tests/py/test1
+lomorf -mode check -in tests/py/test1
 ```
 
 ### 2. Transpile Mode
 
-Runs all mandatory checks and transpiles to Go and/or TypeScript.
+Runs all mandatory checks and bundles the entire input folder into **one** Go file and/or **one** TypeScript file.
 
 ```bash
-# Transpile a single file to Go with a custom package name
-lomorf transpile -in tests/py/test2.py -out ./out/assets.go -lang go -package assets
-lomorf -mode transpile -in tests/py/test2.py -out ./out/assets.go -lang go -package assets
+# Bundle a folder into ONE Go file with a custom package name
+lomorf transpile -in tests/py/test2 -out ./out/assets.go -lang go -package assets
+lomorf -mode transpile -in tests/py/test2 -out ./out/assets.go -lang go -package assets
 
-# Transpile a single file to TypeScript
-lomorf transpile -in tests/py/test2.py -out ./out/assets.ts -lang ts
+# Bundle a folder into ONE TypeScript file
+lomorf transpile -in tests/py/test2 -out ./out/assets.ts -lang ts
 
-# Transpile a directory to both Go and TypeScript
-lomorf transpile -in tests/py -out tests/out -lang all
+# Bundle a folder into ONE Go file and ONE TypeScript file
+lomorf transpile -in tests/py/test1 -out tests/out/test1 -lang all -package test1
 ```
 
 ### Flags
@@ -56,10 +54,10 @@ lomorf transpile -in tests/py -out tests/out -lang all
 | Flag | Modes | Description |
 | --- | --- | --- |
 | `-mode` | flag-style | Execution mode: `check` or `transpile` |
-| `-in` | `check`, `transpile` | Input `.py` file or directory containing `.py` files |
-| `-out` | `transpile` | Output file path (single file + single lang) or output directory |
+| `-in` | `check`, `transpile` | Input folder containing `.py` files (individual files are rejected) |
+| `-out` | `transpile` | Output file path (for `-lang go` or `-lang ts`) or output folder/base path (for `-lang all` / `go,ts`) |
 | `-lang` | `transpile` | Output language: `go`, `ts`, `typescript`, `go,ts`, or `all` |
-| `-package` | `transpile` | Go package name for Go output (optional; defaults to input filename) |
+| `-package` | `transpile` | Go package name for generated Go output (optional; defaults to input folder name) |
 | `-version` | global | Print version and exit |
 
 ## Testing

@@ -174,19 +174,23 @@ func (p *Parser) parseStmt() (ast.Stmt, error) {
 
 func (p *Parser) parseImport() (*ast.ImportStmt, error) {
 	tok := p.advance() // import
-	var modules []string
+	var items []ast.ImportItem
 	for {
+		itemPos := p.cur().Pos
 		name, err := p.parseDottedName()
 		if err != nil {
 			return nil, err
 		}
-		modules = append(modules, name)
+		alias := ""
 		if p.at(lexer.TokenAs) {
 			p.advance()
-			if _, err := p.expect(lexer.TokenIdent); err != nil {
+			aliasTok, err := p.expect(lexer.TokenIdent)
+			if err != nil {
 				return nil, err
 			}
+			alias = aliasTok.Literal
 		}
+		items = append(items, ast.ImportItem{Pos: itemPos, Name: name, Alias: alias})
 		if !p.at(lexer.TokenComma) {
 			break
 		}
@@ -197,18 +201,17 @@ func (p *Parser) parseImport() (*ast.ImportStmt, error) {
 	}
 	return &ast.ImportStmt{
 		Pos:    tok.Pos,
-		Module: strings.Join(modules, ", "),
+		Items:  items,
 		IsFrom: false,
 	}, nil
 }
 
 func (p *Parser) parseFromImport() (*ast.ImportStmt, error) {
 	tok := p.advance() // from
-	// Skip leading relative dots if any
-	var prefix strings.Builder
+	dots := 0
 	for p.at(lexer.TokenDot) {
 		p.advance()
-		prefix.WriteByte('.')
+		dots++
 	}
 	modName := ""
 	if p.at(lexer.TokenIdent) {
@@ -221,7 +224,7 @@ func (p *Parser) parseFromImport() (*ast.ImportStmt, error) {
 	if _, err := p.expect(lexer.TokenImport); err != nil {
 		return nil, err
 	}
-	var names []string
+	var items []ast.ImportItem
 	inParens := false
 	if p.at(lexer.TokenLParen) {
 		inParens = true
@@ -231,21 +234,25 @@ func (p *Parser) parseFromImport() (*ast.ImportStmt, error) {
 		if inParens && p.at(lexer.TokenRParen) {
 			break
 		}
+		itemPos := p.cur().Pos
 		if p.at(lexer.TokenStar) {
 			p.advance()
-			names = append(names, "*")
+			items = append(items, ast.ImportItem{Pos: itemPos, Name: "*"})
 		} else {
 			id, err := p.expect(lexer.TokenIdent)
 			if err != nil {
 				return nil, err
 			}
-			names = append(names, id.Literal)
+			alias := ""
 			if p.at(lexer.TokenAs) {
 				p.advance()
-				if _, err := p.expect(lexer.TokenIdent); err != nil {
+				aliasTok, err := p.expect(lexer.TokenIdent)
+				if err != nil {
 					return nil, err
 				}
+				alias = aliasTok.Literal
 			}
+			items = append(items, ast.ImportItem{Pos: itemPos, Name: id.Literal, Alias: alias})
 		}
 		if !p.at(lexer.TokenComma) {
 			break
@@ -261,10 +268,11 @@ func (p *Parser) parseFromImport() (*ast.ImportStmt, error) {
 		return nil, err
 	}
 	return &ast.ImportStmt{
-		Pos:    tok.Pos,
-		Module: prefix.String() + modName,
-		Names:  names,
-		IsFrom: true,
+		Pos:          tok.Pos,
+		Module:       modName,
+		RelativeDots: dots,
+		Items:        items,
+		IsFrom:       true,
 	}, nil
 }
 
@@ -580,9 +588,18 @@ func (p *Parser) parseTypeExpr() (*ast.TypeExpr, error) {
 
 func (p *Parser) parseSingleTypeExpr() (*ast.TypeExpr, error) {
 	tok := p.cur()
-	var name string
+	var qualifier, name string
 	if tok.Type == lexer.TokenIdent {
 		name = p.advance().Literal
+		if p.at(lexer.TokenDot) {
+			p.advance()
+			memberTok, err := p.expect(lexer.TokenIdent)
+			if err != nil {
+				return nil, err
+			}
+			qualifier = name
+			name = memberTok.Literal
+		}
 	} else if tok.Type == lexer.TokenNone {
 		name = p.advance().Literal
 	} else {
@@ -592,7 +609,7 @@ func (p *Parser) parseSingleTypeExpr() (*ast.TypeExpr, error) {
 		}
 	}
 
-	te := &ast.TypeExpr{Pos: tok.Pos, Name: name}
+	te := &ast.TypeExpr{Pos: tok.Pos, Qualifier: qualifier, Name: name}
 	if p.at(lexer.TokenLBracket) {
 		p.advance()
 		for !p.at(lexer.TokenRBracket) && !p.at(lexer.TokenEOF) {
