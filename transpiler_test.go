@@ -1402,3 +1402,101 @@ console.log([fam, kids, nonMatch, sameP, diffP].join("|"));
 		t.Fatalf("parity mismatch (want %q):\n  go: %s\n  ts: %s", want, goOut, tsOut)
 	}
 }
+
+func TestEndToEndParityTest6OptionalGuardAndNilInit(t *testing.T) {
+	inDir := filepath.Join("tests", "py", "test6")
+	res, err := transpiler.TranspileDir(inDir, "", "", transpiler.Options{
+		GoPackage: "test6",
+		EmitGo:    true,
+		EmitTS:    true,
+	})
+	if err != nil {
+		t.Fatalf("TranspileDir(test6) failed: %v", err)
+	}
+
+	tmpDir := t.TempDir()
+
+	// 1. Go execution
+	goDir := filepath.Join(tmpDir, "go_t6")
+	_ = os.MkdirAll(filepath.Join(goDir, "test6"), 0o755)
+	_ = os.WriteFile(filepath.Join(goDir, "go.mod"), []byte("module t6_e2e\n\ngo 1.25.1\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(goDir, "test6", "test6.go"), []byte(res.GoCode), 0o644)
+	goMain := `package main
+import (
+	"fmt"
+	"t6_e2e/test6"
+)
+func sp(s string) *string { return &s }
+func show(p *string) string {
+	if p == nil {
+		return "NONE"
+	}
+	return *p
+}
+func main() {
+	r1 := test6.Bar(nil)
+	f2 := test6.Foo{A: 1, B: nil}
+	r2 := test6.Bar(&f2)
+	f3 := test6.Foo{A: 2, B: sp("hello")}
+	r3 := test6.Bar(&f3)
+	fmt.Printf("%s|%s|%s\n", show(r1), show(r2), show(r3))
+}
+`
+	_ = os.WriteFile(filepath.Join(goDir, "main.go"), []byte(goMain), 0o644)
+	goCmd := exec.Command("go", "run", ".")
+	goCmd.Dir = goDir
+	goOutBytes, err := goCmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("Go test6 run failed: %v\n%s\n%s", err, string(goOutBytes), res.GoCode)
+	}
+	goOut := strings.TrimSpace(string(goOutBytes))
+
+	// 2. TypeScript execution
+	tsDir := filepath.Join(tmpDir, "ts_t6")
+	_ = os.MkdirAll(tsDir, 0o755)
+	_ = os.WriteFile(filepath.Join(tsDir, "test6.ts"), []byte(res.TSCode), 0o644)
+	tsMain := `import { bar } from "./test6.ts";
+const show = (p: string | null) => (p === null ? "NONE" : p);
+const r1 = bar(null);
+const r2 = bar({ a: 1, b: null });
+const r3 = bar({ a: 2, b: "hello" });
+console.log([show(r1), show(r2), show(r3)].join("|"));
+`
+	_ = os.WriteFile(filepath.Join(tsDir, "main.ts"), []byte(tsMain), 0o644)
+	nodeCmd := exec.Command("node", "main.ts")
+	nodeCmd.Dir = tsDir
+	tsOutBytes, err := nodeCmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("TS test6 run failed: %v\n%s\n%s", err, string(tsOutBytes), res.TSCode)
+	}
+	tsOut := strings.TrimSpace(string(tsOutBytes))
+
+	// 3. Python execution
+	pyRunner := `import sys
+sys.path.insert(0, "tests/py/test6")
+import test as m
+def show(p):
+    return "NONE" if p is None else p
+r1 = m.bar(None)
+f2 = m.foo()
+f2.a = 1
+f2.b = None
+r2 = m.bar(f2)
+f3 = m.foo()
+f3.a = 2
+f3.b = "hello"
+r3 = m.bar(f3)
+print("|".join([show(r1), show(r2), show(r3)]))
+`
+	pyCmd := exec.Command("python3", "-c", pyRunner)
+	pyOutBytes, err := pyCmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("Python test6 run failed: %v\n%s", err, string(pyOutBytes))
+	}
+	pyOut := strings.TrimSpace(string(pyOutBytes))
+
+	want := "NONE|NONE|hello"
+	if goOut != want || tsOut != want || pyOut != want {
+		t.Fatalf("test6 parity mismatch (want %q):\n  go: %s\n  ts: %s\n  py: %s", want, goOut, tsOut, pyOut)
+	}
+}

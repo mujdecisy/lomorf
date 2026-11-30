@@ -332,6 +332,8 @@ func (g *Generator) emitGlobal(s *ast.AssignStmt) *nsGlobalField {
 
 	if s.Value == nil {
 		g.writeLine(fmt.Sprintf("var %s %s", varName, goT))
+	} else if _, isNone := s.Value.(*ast.NoneLit); isNone {
+		g.writeLine(fmt.Sprintf("var %s %s", varName, goT))
 	} else {
 		valCode := g.emitExpr(s.Value, t)
 		if isGoConstExpr(s.Value, t) {
@@ -462,7 +464,11 @@ func (g *Generator) emitAssign(s *ast.AssignStmt) {
 
 		valCode := g.emitExpr(s.Value, t)
 		if isDecl {
-			g.writeLine(fmt.Sprintf("%s := %s", name, valCode))
+			if _, isNone := s.Value.(*ast.NoneLit); isNone {
+				g.writeLine(fmt.Sprintf("var %s %s", name, g.goType(t)))
+			} else {
+				g.writeLine(fmt.Sprintf("%s := %s", name, valCode))
+			}
 		} else {
 			g.writeLine(fmt.Sprintf("%s %s %s", name, s.Op, valCode))
 		}

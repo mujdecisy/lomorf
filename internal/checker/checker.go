@@ -1358,6 +1358,9 @@ func (c *Checker) inferExpr(expr ast.Expr, sc *scope, expected *Type) *Type {
 		return c.checkAttrExpr(e, sc)
 
 	case *ast.IndexExpr:
+		prevInNone := c.inNoneCheck
+		c.inNoneCheck = false
+		defer func() { c.inNoneCheck = prevInNone }()
 		objType := c.checkExpr(e.Object, sc, nil)
 		switch objType.Kind {
 		case KindList:
@@ -1405,7 +1408,10 @@ func (c *Checker) inferExpr(expr ast.Expr, sc *scope, expected *Type) *Type {
 }
 
 func (c *Checker) checkSliceExpr(e *ast.SliceExpr, sc *scope) *Type {
+	prevInNone := c.inNoneCheck
+	c.inNoneCheck = false
 	objType := c.checkExpr(e.Object, sc, nil)
+	c.inNoneCheck = prevInNone
 	if e.Step != nil {
 		c.addError(e.Pos, ErrUnsupportedConstruct, "stepped/complex slicing ('x[start:stop:step]') is not allowed; extract a loop or helper method instead")
 	}
@@ -1674,7 +1680,10 @@ func (c *Checker) checkAttrExpr(e *ast.AttrExpr, sc *scope) *Type {
 		}
 	}
 
+	prevInNone := c.inNoneCheck
+	c.inNoneCheck = false
 	objType := c.checkExpr(e.Object, sc, nil)
+	c.inNoneCheck = prevInNone
 	if objType.Kind == KindUnknown {
 		return TypeUnknown
 	}
