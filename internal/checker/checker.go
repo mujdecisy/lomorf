@@ -766,6 +766,31 @@ func extractNoneCheck(cond ast.Expr) (path string, isNotNone bool, ok bool) {
 	return p, bin.Op == "is not", true
 }
 
+// extractNonNullPaths collects all paths guaranteed to be non-None when cond is true
+// (supports `x is not None` and compound `a is not None and b is not None and ...`).
+func extractNonNullPaths(cond ast.Expr) []string {
+	if p, isNotNone, ok := extractNoneCheck(cond); ok && isNotNone {
+		return []string{p}
+	}
+	if bin, ok := cond.(*ast.BinaryExpr); ok && bin.Op == "and" {
+		left := extractNonNullPaths(bin.Left)
+		right := extractNonNullPaths(bin.Right)
+		return append(left, right...)
+	}
+	return nil
+}
+
+// invalidatePath removes path and any nested attribute paths (path.*) from nonNullPaths.
+func invalidatePath(paths map[string]bool, root string) {
+	delete(paths, root)
+	prefix := root + "."
+	for k := range paths {
+		if strings.HasPrefix(k, prefix) {
+			delete(paths, k)
+		}
+	}
+}
+
 func stmtsAlwaysExit(stmts []ast.Stmt) bool {
 	for _, s := range stmts {
 		switch st := s.(type) {
@@ -906,8 +931,8 @@ func (c *Checker) checkStmt(stmt ast.Stmt, sc *scope) {
 		savedNarrow := cloneStringSet(c.nonNullPaths)
 		nPath, isNotNone, hasNoneCheck := extractNoneCheck(s.Cond)
 
-		if hasNoneCheck && isNotNone {
-			c.nonNullPaths[nPath] = true
+		for _, p := range extractNonNullPaths(s.Cond) {
+			c.nonNullPaths[p] = true
 		}
 		c.pushBlock()
 		c.checkStmts(s.Body, sc)
@@ -924,8 +949,8 @@ func (c *Checker) checkStmt(stmt ast.Stmt, sc *scope) {
 			}
 			elifSaved := cloneStringSet(c.nonNullPaths)
 			ePath, eNotNone, eHas := extractNoneCheck(elif.Cond)
-			if eHas && eNotNone {
-				c.nonNullPaths[ePath] = true
+			for _, p := range extractNonNullPaths(elif.Cond) {
+				c.nonNullPaths[p] = true
 			}
 			c.pushBlock()
 			c.checkStmts(elif.Body, sc)
@@ -972,11 +997,16 @@ func (c *Checker) checkStmt(stmt ast.Stmt, sc *scope) {
 		if condType.Kind != KindUnknown && !condType.IsTruthyCompatible() {
 			c.addError(s.Cond.Position(), ErrTypeMismatch, "while condition of type %s cannot be evaluated as boolean", condType.String())
 		}
+		savedNarrow := cloneStringSet(c.nonNullPaths)
+		for _, p := range extractNonNullPaths(s.Cond) {
+			c.nonNullPaths[p] = true
+		}
 		c.loopDepth++
 		c.pushBlock()
 		c.checkStmts(s.Body, sc)
 		c.popBlock()
 		c.loopDepth--
+		c.nonNullPaths = savedNarrow
 	case *ast.ExprStmt:
 		c.checkExpr(s.Expr, sc, nil)
 	}
@@ -1040,7 +1070,7 @@ func (c *Checker) checkLocalAssign(s *ast.AssignStmt, sc *scope) {
 					c.checked.WrapOptional[s.Value] = true
 				}
 			}
-			delete(c.nonNullPaths, tgt.Name)
+			invalidatePath(c.nonNullPaths, tgt.Name)
 			if !c.isBlockInScope(c.blockOrigin[tgt.Name]) {
 				c.markHoisted(tgt.Name, existingType)
 			}
@@ -1464,6 +1494,40 @@ func (c *Checker) checkBinaryExpr(e *ast.BinaryExpr, sc *scope) *Type {
 		return TypeBool
 	}
 
+	if e.Op == "and" {
+		lt := c.checkExpr(e.Left, sc, nil)
+		savedNarrow := cloneStringSet(c.nonNullPaths)
+		for _, p := range extractNonNullPaths(e.Left) {
+			c.nonNullPaths[p] = true
+		}
+		rt := c.checkExpr(e.Right, sc, nil)
+		c.nonNullPaths = savedNarrow
+		if lt.Kind != KindUnknown && !lt.IsTruthyCompatible() {
+			c.addError(e.Left.Position(), ErrTypeMismatch, "operand of \"and\" has non-truthy type %s", lt.String())
+		}
+		if rt.Kind != KindUnknown && !rt.IsTruthyCompatible() {
+			c.addError(e.Right.Position(), ErrTypeMismatch, "operand of \"and\" has non-truthy type %s", rt.String())
+		}
+		return TypeBool
+	}
+
+	if e.Op == "or" {
+		lt := c.checkExpr(e.Left, sc, nil)
+		savedNarrow := cloneStringSet(c.nonNullPaths)
+		if p, isNotNone, ok := extractNoneCheck(e.Left); ok && !isNotNone {
+			c.nonNullPaths[p] = true
+		}
+		rt := c.checkExpr(e.Right, sc, nil)
+		c.nonNullPaths = savedNarrow
+		if lt.Kind != KindUnknown && !lt.IsTruthyCompatible() {
+			c.addError(e.Left.Position(), ErrTypeMismatch, "operand of \"or\" has non-truthy type %s", lt.String())
+		}
+		if rt.Kind != KindUnknown && !rt.IsTruthyCompatible() {
+			c.addError(e.Right.Position(), ErrTypeMismatch, "operand of \"or\" has non-truthy type %s", rt.String())
+		}
+		return TypeBool
+	}
+
 	lt := c.checkExpr(e.Left, sc, nil)
 	rt := c.checkExpr(e.Right, sc, nil)
 	if lt.Kind == KindUnknown || rt.Kind == KindUnknown {
@@ -1476,16 +1540,15 @@ func (c *Checker) checkBinaryExpr(e *ast.BinaryExpr, sc *scope) *Type {
 	}
 
 	switch e.Op {
-	case "and", "or":
-		if !lt.IsTruthyCompatible() {
-			c.addError(e.Left.Position(), ErrTypeMismatch, "operand of %q has non-truthy type %s", e.Op, lt.String())
-		}
-		if !rt.IsTruthyCompatible() {
-			c.addError(e.Right.Position(), ErrTypeMismatch, "operand of %q has non-truthy type %s", e.Op, rt.String())
-		}
-		return TypeBool
 	case "==", "!=":
-		if !lt.Equals(rt) && !(lt.IsNumeric() && rt.IsNumeric()) {
+		compatible := lt.Equals(rt) || (lt.IsNumeric() && rt.IsNumeric())
+		if !compatible && lt.Kind == KindOptional && rt.Kind != KindOptional {
+			compatible = lt.ElemType.Equals(rt) || (lt.ElemType.IsNumeric() && rt.IsNumeric())
+		}
+		if !compatible && rt.Kind == KindOptional && lt.Kind != KindOptional {
+			compatible = rt.ElemType.Equals(lt) || (rt.ElemType.IsNumeric() && lt.IsNumeric())
+		}
+		if !compatible {
 			c.addError(e.Pos, ErrTypeMismatch, "cannot compare %s and %s with %s", lt.String(), rt.String(), e.Op)
 		}
 		return TypeBool

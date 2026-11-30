@@ -842,11 +842,18 @@ func (g *Generator) emitExprCore(expr ast.Expr, expected *checker.Type) string {
 				return fmt.Sprintf("imag(%s)", g.emitExpr(e.Object, nil))
 			}
 		}
-		return fmt.Sprintf("%s.%s", g.emitExpr(e.Object, nil), toExportedGoName(e.Attr))
+		objCode := g.emitExpr(e.Object, nil)
+		if g.cm.DerefExprs[e.Object] {
+			objCode = "(" + objCode + ")"
+		}
+		return fmt.Sprintf("%s.%s", objCode, toExportedGoName(e.Attr))
 
 	case *ast.IndexExpr:
 		objT := g.cm.ExprTypes[e.Object]
 		objCode := g.emitExpr(e.Object, nil)
+		if g.cm.DerefExprs[e.Object] {
+			objCode = "(" + objCode + ")"
+		}
 		idxCode := g.emitExpr(e.Index, nil)
 		if objT != nil && objT.Kind == checker.KindStr {
 			return fmt.Sprintf("string(%s[%s])", objCode, idxCode)
@@ -942,6 +949,36 @@ func (g *Generator) emitBinaryExpr(e *ast.BinaryExpr) string {
 		return fmt.Sprintf("(%s == %s)", g.emitExpr(e.Left, nil), g.emitExpr(e.Right, nil))
 	case "is not":
 		return fmt.Sprintf("(%s != %s)", g.emitExpr(e.Left, nil), g.emitExpr(e.Right, nil))
+	case "==", "!=":
+		lt := g.cm.ExprTypes[e.Left]
+		rt := g.cm.ExprTypes[e.Right]
+		lCode := g.emitExpr(e.Left, nil)
+		rCode := g.emitExpr(e.Right, nil)
+		neg := ""
+		if e.Op == "!=" {
+			neg = "!"
+		}
+		if lt != nil && rt != nil {
+			if lt.Kind == checker.KindOptional && rt.Kind == checker.KindOptional {
+				g.helpers["optPtrEq"] = true
+				return fmt.Sprintf("%s%s(%s, %s)", neg, g.helperName("optPtrEq"), lCode, rCode)
+			}
+			if lt.Kind == checker.KindOptional && rt.Kind != checker.KindOptional {
+				g.helpers["optEq"] = true
+				rVal := g.coerceGoNumeric(rCode, rt, lt.ElemType.Kind)
+				return fmt.Sprintf("%s%s(%s, %s)", neg, g.helperName("optEq"), lCode, rVal)
+			}
+			if rt.Kind == checker.KindOptional && lt.Kind != checker.KindOptional {
+				g.helpers["optEq"] = true
+				lVal := g.coerceGoNumeric(lCode, lt, rt.ElemType.Kind)
+				return fmt.Sprintf("%s%s(%s, %s)", neg, g.helperName("optEq"), rCode, lVal)
+			}
+			if lt.Kind != rt.Kind && lt.IsNumeric() && rt.IsNumeric() {
+				lCode = g.coerceGoNumeric(lCode, lt, checker.KindFloat)
+				rCode = g.coerceGoNumeric(rCode, rt, checker.KindFloat)
+			}
+		}
+		return fmt.Sprintf("(%s %s %s)", lCode, e.Op, rCode)
 	case "in", "not in":
 		rt := g.cm.ExprTypes[e.Right]
 		lCode := g.emitExpr(e.Left, nil)
@@ -1331,6 +1368,12 @@ func (g *Generator) emitHelpers() string {
 	var b strings.Builder
 	if g.helpers["ptr"] {
 		fmt.Fprintf(&b, "func %s[T any](v T) *T {\n\treturn &v\n}\n\n", g.helperName("ptr"))
+	}
+	if g.helpers["optEq"] {
+		fmt.Fprintf(&b, "func %s[T comparable](opt *T, val T) bool {\n\treturn opt != nil && *opt == val\n}\n\n", g.helperName("optEq"))
+	}
+	if g.helpers["optPtrEq"] {
+		fmt.Fprintf(&b, "func %s[T comparable](a, b *T) bool {\n\tif a == nil || b == nil {\n\t\treturn a == b\n\t}\n\treturn *a == *b\n}\n\n", g.helperName("optPtrEq"))
 	}
 	if g.helpers["setHas"] {
 		fmt.Fprintf(&b, "func %s[T comparable](s map[T]struct{}, v T) bool {\n\t_, ok := s[v]\n\treturn ok\n}\n\n", g.helperName("setHas"))

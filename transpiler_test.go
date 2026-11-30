@@ -1254,3 +1254,151 @@ console.log([billing.total_with_tax(b), inventory.needs_restock(inv), billing.TA
 		t.Fatalf("3-way parity mismatch (want %q):\n  py: %s\n  go: %s\n  ts: %s", want, pyOut, goOut, tsOut)
 	}
 }
+
+func TestWhileNarrowingAndOptionalEqualityParity(t *testing.T) {
+	src := `
+class Asset:
+    id_: str
+    parent_asset_id: str | None
+
+def find_parent(all_assets: list[Asset], asset_id: str) -> Asset | None:
+    by_id: dict[str, Asset] = {}
+    for a in all_assets:
+        by_id[a.id_] = a
+    if asset_id not in by_id:
+        return None
+    cur: Asset = by_id[asset_id]
+    if cur.parent_asset_id is not None and cur.parent_asset_id in by_id:
+        return by_id[cur.parent_asset_id]
+    return None
+
+def get_ancestor_family(all_assets: list[Asset], asset_id: str) -> list[Asset]:
+    family: list[Asset] = []
+    current_id: str = asset_id
+    current_asset: Asset | None = find_parent(all_assets, current_id)
+    while current_asset is not None:
+        family.append(current_asset)
+        current_id = current_asset.id_
+        current_asset = find_parent(all_assets, current_id)
+    return family
+
+def get_direct_children(all_assets: list[Asset], asset_id: str) -> list[Asset]:
+    out: list[Asset] = []
+    for asset in all_assets:
+        if asset.parent_asset_id == asset_id:
+            out.append(asset)
+    return out
+
+def count_non_matching_parent(all_assets: list[Asset], asset_id: str) -> int:
+    n: int = 0
+    for asset in all_assets:
+        if asset.parent_asset_id != asset_id:
+            n += 1
+    return n
+
+def same_parent(a: Asset, b: Asset) -> bool:
+    return a.parent_asset_id == b.parent_asset_id
+`
+	res, err := transpiler.TranspileSource("narrow.py", src, transpiler.Options{
+		GoPackage: "narrow",
+		EmitGo:    true,
+		EmitTS:    true,
+	})
+	if err != nil {
+		t.Fatalf("transpile narrow.py failed: %v", err)
+	}
+
+	// Negative test: using current_asset after reassignment inside while without re-checking must fail
+	assertValidationCode(t, "reject_use_after_reassign_in_while", `
+class Asset:
+    id_: str
+
+def next_asset() -> Asset | None:
+    return None
+
+def bad() -> str:
+    cur: Asset | None = next_asset()
+    while cur is not None:
+        cur = next_asset()
+        return cur.id_
+    return ""
+`, checker.ErrUnknownField)
+
+	tmpDir := t.TempDir()
+
+	// 1. Go execution
+	goDir := filepath.Join(tmpDir, "go_narrow")
+	_ = os.MkdirAll(filepath.Join(goDir, "narrow"), 0o755)
+	_ = os.WriteFile(filepath.Join(goDir, "go.mod"), []byte("module narrow_e2e\n\ngo 1.25.1\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(goDir, "narrow", "narrow.go"), []byte(res.GoCode), 0o644)
+	goMain := `package main
+import (
+	"fmt"
+	"strings"
+	"narrow_e2e/narrow"
+)
+func sp(s string) *string { return &s }
+func main() {
+	// Deliberately use two distinct *string pointers holding "a1" to test value equality
+	a1 := narrow.Asset{Id: "a1", ParentAssetId: nil}
+	a2 := narrow.Asset{Id: "a2", ParentAssetId: sp("a1")}
+	a3 := narrow.Asset{Id: "a3", ParentAssetId: sp("a2")}
+	a4 := narrow.Asset{Id: "a4", ParentAssetId: sp("a1")}
+	all := []narrow.Asset{a1, a2, a3, a4}
+
+	fam := narrow.GetAncestorFamily(all, "a3")
+	var famIds []string
+	for _, a := range fam {
+		famIds = append(famIds, a.Id)
+	}
+	kids := narrow.GetDirectChildren(all, "a1")
+	var kidIds []string
+	for _, a := range kids {
+		kidIds = append(kidIds, a.Id)
+	}
+	nonMatch := narrow.CountNonMatchingParent(all, "a1")
+	sameP := narrow.SameParent(a2, a4)
+	diffP := narrow.SameParent(a1, a2)
+	fmt.Printf("%s|%s|%d|%v|%v\n", strings.Join(famIds, ","), strings.Join(kidIds, ","), nonMatch, sameP, diffP)
+}
+`
+	_ = os.WriteFile(filepath.Join(goDir, "main.go"), []byte(goMain), 0o644)
+	goCmd := exec.Command("go", "run", ".")
+	goCmd.Dir = goDir
+	goOutBytes, err := goCmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("Go narrow run failed: %v\n%s\n%s", err, string(goOutBytes), res.GoCode)
+	}
+	goOut := strings.TrimSpace(string(goOutBytes))
+
+	// 2. TypeScript execution
+	tsDir := filepath.Join(tmpDir, "ts_narrow")
+	_ = os.MkdirAll(tsDir, 0o755)
+	_ = os.WriteFile(filepath.Join(tsDir, "narrow.ts"), []byte(res.TSCode), 0o644)
+	tsMain := `import { get_ancestor_family, get_direct_children, count_non_matching_parent, same_parent } from "./narrow.ts";
+const a1 = { id_: "a1", parent_asset_id: null };
+const a2 = { id_: "a2", parent_asset_id: "a1" };
+const a3 = { id_: "a3", parent_asset_id: "a2" };
+const a4 = { id_: "a4", parent_asset_id: "a1" };
+const all = [a1, a2, a3, a4];
+const fam = get_ancestor_family(all, "a3").map((a) => a.id_).join(",");
+const kids = get_direct_children(all, "a1").map((a) => a.id_).join(",");
+const nonMatch = count_non_matching_parent(all, "a1");
+const sameP = same_parent(a2, a4);
+const diffP = same_parent(a1, a2);
+console.log([fam, kids, nonMatch, sameP, diffP].join("|"));
+`
+	_ = os.WriteFile(filepath.Join(tsDir, "main.ts"), []byte(tsMain), 0o644)
+	nodeCmd := exec.Command("node", "main.ts")
+	nodeCmd.Dir = tsDir
+	tsOutBytes, err := nodeCmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("TS narrow run failed: %v\n%s\n%s", err, string(tsOutBytes), res.TSCode)
+	}
+	tsOut := strings.TrimSpace(string(tsOutBytes))
+
+	want := "a2,a1|a2,a4|2|true|false"
+	if goOut != want || tsOut != want {
+		t.Fatalf("parity mismatch (want %q):\n  go: %s\n  ts: %s", want, goOut, tsOut)
+	}
+}
