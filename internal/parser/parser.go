@@ -132,10 +132,12 @@ func (p *Parser) parseStmt() (ast.Stmt, error) {
 		return p.parseFromImport()
 	case lexer.TokenAt:
 		return p.parseDecorated()
+	case lexer.TokenDirective:
+		return p.parseDirectedStmt()
 	case lexer.TokenAsync:
 		return p.parseAsyncStmt()
 	case lexer.TokenClass:
-		return p.parseClass()
+		return p.parseClass(nil)
 	case lexer.TokenDef:
 		return p.parseFunc(nil, false)
 	case lexer.TokenIf:
@@ -295,6 +297,28 @@ func (p *Parser) parseDottedName() (string, error) {
 	return b.String(), nil
 }
 
+func (p *Parser) parseDirectedStmt() (ast.Stmt, error) {
+	var directives []ast.Directive
+	for p.at(lexer.TokenDirective) {
+		tok := p.advance()
+		directives = append(directives, ast.Directive{
+			Pos:     tok.Pos,
+			Payload: tok.Literal,
+		})
+		if err := p.expectNewlineOrEOF(); err != nil {
+			return nil, err
+		}
+		p.skipNewlines()
+	}
+	if p.at(lexer.TokenClass) {
+		return p.parseClass(directives)
+	}
+	return &ast.MisplacedDirectiveStmt{
+		Pos:     directives[0].Pos,
+		Payload: directives[0].Payload,
+	}, nil
+}
+
 func (p *Parser) parseDecorated() (ast.Stmt, error) {
 	var decorators []ast.Expr
 	firstPos := p.cur().Pos
@@ -321,7 +345,7 @@ func (p *Parser) parseDecorated() (ast.Stmt, error) {
 		return &ast.UnsupportedStmt{Pos: firstPos, Keyword: "async", Detail: "async statements are not supported"}, nil
 	}
 	if p.at(lexer.TokenClass) {
-		if _, err := p.parseClass(); err != nil {
+		if _, err := p.parseClass(nil); err != nil {
 			return nil, err
 		}
 		return &ast.UnsupportedStmt{Pos: firstPos, Keyword: "@decorator", Detail: "class decorators are not supported"}, nil
@@ -382,7 +406,7 @@ func (p *Parser) skipUnsupportedBody() {
 	}
 }
 
-func (p *Parser) parseClass() (*ast.ClassDecl, error) {
+func (p *Parser) parseClass(directives []ast.Directive) (*ast.ClassDecl, error) {
 	tok := p.advance() // class
 	nameTok, err := p.expect(lexer.TokenIdent)
 	if err != nil {
@@ -421,23 +445,42 @@ func (p *Parser) parseClass() (*ast.ClassDecl, error) {
 	}
 
 	cls := &ast.ClassDecl{
-		Pos:   tok.Pos,
-		Name:  nameTok.Literal,
-		Bases: bases,
+		Pos:        tok.Pos,
+		Name:       nameTok.Literal,
+		Bases:      bases,
+		Directives: directives,
 	}
 
+	var pendingDirectives []ast.Directive
 	p.skipNewlines()
 	for !p.at(lexer.TokenDedent) && !p.at(lexer.TokenEOF) {
 		switch p.cur().Type {
+		case lexer.TokenDirective:
+			dTok := p.advance()
+			if err := p.expectNewlineOrEOF(); err != nil {
+				return nil, err
+			}
+			pendingDirectives = append(pendingDirectives, ast.Directive{
+				Pos:     dTok.Pos,
+				Payload: dTok.Literal,
+			})
 		case lexer.TokenPass:
 			p.advance()
 			if err := p.expectNewlineOrEOF(); err != nil {
 				return nil, err
 			}
+			if len(pendingDirectives) > 0 {
+				cls.MisplacedDirectives = append(cls.MisplacedDirectives, pendingDirectives...)
+				pendingDirectives = nil
+			}
 		case lexer.TokenDef:
 			fn, err := p.parseFunc(nil, false)
 			if err != nil {
 				return nil, err
+			}
+			if len(pendingDirectives) > 0 {
+				cls.MisplacedDirectives = append(cls.MisplacedDirectives, pendingDirectives...)
+				pendingDirectives = nil
 			}
 			cls.Methods = append(cls.Methods, fn)
 		case lexer.TokenIdent:
@@ -459,6 +502,17 @@ func (p *Parser) parseClass() (*ast.ClassDecl, error) {
 				}
 				field.Default = val
 			}
+			if len(pendingDirectives) > 0 {
+				field.Directives = append(field.Directives, pendingDirectives...)
+				pendingDirectives = nil
+			}
+			if p.at(lexer.TokenDirective) {
+				dTok := p.advance()
+				field.Directives = append(field.Directives, ast.Directive{
+					Pos:     dTok.Pos,
+					Payload: dTok.Literal,
+				})
+			}
 			if err := p.expectNewlineOrEOF(); err != nil {
 				return nil, err
 			}
@@ -470,6 +524,10 @@ func (p *Parser) parseClass() (*ast.ClassDecl, error) {
 			}
 		}
 		p.skipNewlines()
+	}
+
+	if len(pendingDirectives) > 0 {
+		cls.MisplacedDirectives = append(cls.MisplacedDirectives, pendingDirectives...)
 	}
 
 	if _, err := p.expect(lexer.TokenDedent); err != nil {

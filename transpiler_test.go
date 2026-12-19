@@ -1,6 +1,7 @@
 package main_test
 
 import (
+	"encoding/json"
 	"errors"
 	"os"
 	"os/exec"
@@ -12,6 +13,8 @@ import (
 	"github.com/mujdecisy/lomorf/internal/codegen/gogen"
 	"github.com/mujdecisy/lomorf/internal/codegen/tsgen"
 	"github.com/mujdecisy/lomorf/internal/transpiler"
+	"github.com/mujdecisy/lomorf/tests/out/test7"
+	"github.com/mujdecisy/lomorf/tests/out/test7/pb"
 )
 
 func assertValidationCode(t *testing.T, name string, src string, wantCode checker.ErrorCode) {
@@ -1498,5 +1501,776 @@ print("|".join([show(r1), show(r2), show(r3)]))
 	want := "NONE|NONE|hello"
 	if goOut != want || tsOut != want || pyOut != want {
 		t.Fatalf("test6 parity mismatch (want %q):\n  go: %s\n  ts: %s\n  py: %s", want, goOut, tsOut, pyOut)
+	}
+}
+
+func TestExternalTypeBindingValidation(t *testing.T) {
+	assertValidationCode(t, "empty_bind", `
+# lomorf:bind
+class Asset:
+    id: str
+`, checker.ErrInvalidBinding)
+
+	assertValidationCode(t, "unknown_bind_key", `
+# lomorf:bind rust="crate::Asset"
+class Asset:
+    id: str
+`, checker.ErrInvalidBinding)
+
+	assertValidationCode(t, "duplicate_bind_key_same_line", `
+# lomorf:bind go="example.com/pb:Asset" go="example.com/pb2:Asset"
+class Asset:
+    id: str
+`, checker.ErrInvalidBinding)
+
+	assertValidationCode(t, "duplicate_bind_key_multi_line", `
+# lomorf:bind go="example.com/pb:Asset"
+# lomorf:bind go="example.com/pb2:Asset"
+class Asset:
+    id: str
+`, checker.ErrInvalidBinding)
+
+	assertValidationCode(t, "malformed_missing_eq", `
+# lomorf:bind go "example.com/pb:Asset"
+class Asset:
+    id: str
+`, checker.ErrInvalidBinding)
+
+	assertValidationCode(t, "malformed_unterminated_quote", `
+# lomorf:bind go="example.com/pb:Asset
+class Asset:
+    id: str
+`, checker.ErrInvalidBinding)
+
+	assertValidationCode(t, "misplaced_before_def", `
+# lomorf:bind go="example.com/pb:Asset"
+def f() -> int:
+    return 1
+`, checker.ErrInvalidBinding)
+
+	assertValidationCode(t, "misplaced_inside_func", `
+def f() -> int:
+    # lomorf:bind go="example.com/pb:Asset"
+    return 1
+`, checker.ErrInvalidBinding)
+
+	assertValidationCode(t, "misplaced_in_class_before_pass", `
+class Asset:
+    # lomorf:bind go="ID"
+    pass
+`, checker.ErrInvalidBinding)
+
+	assertValidationCode(t, "misplaced_in_class_before_def", `
+class Asset:
+    # lomorf:bind go="ID"
+    def m() -> None:
+        pass
+`, checker.ErrInvalidBinding)
+
+	assertValidationCode(t, "misplaced_in_class_at_end", `
+class Asset:
+    id: str
+    # lomorf:bind go="ID"
+`, checker.ErrInvalidBinding)
+
+	assertValidationCode(t, "unexported_external_go_type", `
+# lomorf:bind go="example.com/pb:asset"
+class Asset:
+    id: str
+`, checker.ErrInvalidBinding)
+
+	assertValidationCode(t, "unexported_external_go_field", `
+# lomorf:bind go="example.com/pb:Asset"
+class Asset:
+    id: str  # lomorf:bind go="id"
+`, checker.ErrInvalidBinding)
+
+	assertValidationCode(t, "invalid_go_multiple_colons", `
+# lomorf:bind go="example.com:8080/pb:Asset"
+class Asset:
+    id: str
+`, checker.ErrInvalidBinding)
+
+	assertValidationCode(t, "invalid_ts_multiple_colons", `
+# lomorf:bind ts="./gen:pb:Asset"
+class Asset:
+    id: str
+`, checker.ErrInvalidBinding)
+
+	assertValidationCode(t, "invalid_go_ident", `
+# lomorf:bind go=":123Bad"
+class Asset:
+    id: str
+`, checker.ErrInvalidBinding)
+
+	assertValidationCode(t, "invalid_ts_ident", `
+# lomorf:bind ts=":class"
+class Asset:
+    id: str
+`, checker.ErrInvalidBinding)
+}
+
+func TestExternalTypeBindingCodegen(t *testing.T) {
+	t.Run("pointer_go_and_ts_with_field_overrides", func(t *testing.T) {
+		src := `
+# lomorf:bind go="*github.com/org/repo/gen/assetpb:Asset"
+# lomorf:bind ts="./gen/asset_pb:Asset"
+class Asset:
+    id: str
+    type_: str  # lomorf:bind go="Type" ts="type"
+    # lomorf:bind ts="parentId"
+    parent_id: str | None
+
+def make_asset(id: str, kind: str) -> Asset:
+    a: Asset = Asset()
+    a.id = id
+    a.type_ = kind
+    a.parent_id = None
+    return a
+
+def maybe_get(a: Asset | None) -> Asset | None:
+    if a is None:
+        return None
+    if a.parent_id is not None:
+        return a
+    return a
+
+def same_asset(a: Asset, b: Asset | None) -> bool:
+    return a == b
+`
+		res, err := transpiler.TranspileSource("assets.py", src, transpiler.Options{
+			GoPackage: "assets",
+			EmitGo:    true,
+			EmitTS:    true,
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+
+		// Go assertions
+		if strings.Contains(res.GoCode, "type Asset struct") {
+			t.Errorf("Go output should not emit Asset struct:\n%s", res.GoCode)
+		}
+		if !strings.Contains(res.GoCode, `assetpb "github.com/org/repo/gen/assetpb"`) {
+			t.Errorf("Go output missing external import:\n%s", res.GoCode)
+		}
+		if strings.Contains(res.GoCode, "**assetpb.Asset") {
+			t.Errorf("Go output should not double-pointer Asset | None:\n%s", res.GoCode)
+		}
+		if strings.Contains(res.GoCode, "_ptr(") {
+			t.Errorf("Go output should not wrap pointer-bound Asset in _ptr:\n%s", res.GoCode)
+		}
+		if strings.Contains(res.GoCode, "_optEq") || strings.Contains(res.GoCode, "_optPtrEq") {
+			t.Errorf("Go output should compare pointer-bound Asset directly with ==:\n%s", res.GoCode)
+		}
+		if !strings.Contains(res.GoCode, "a := &assetpb.Asset{}") {
+			t.Errorf("Go output should instantiate pointer-bound Asset with &assetpb.Asset{}:\n%s", res.GoCode)
+		}
+		if !strings.Contains(res.GoCode, "a.Type = kind") {
+			t.Errorf("Go output should apply go field override:\n%s", res.GoCode)
+		}
+
+		// TS assertions
+		if strings.Contains(res.TSCode, "export interface Asset") {
+			t.Errorf("TS output should not emit Asset interface:\n%s", res.TSCode)
+		}
+		if !strings.Contains(res.TSCode, `import type { Asset } from "./gen/asset_pb";`) {
+			t.Errorf("TS output missing import type:\n%s", res.TSCode)
+		}
+		if !strings.Contains(res.TSCode, "a.type = kind;") {
+			t.Errorf("TS output should apply inline ts field override:\n%s", res.TSCode)
+		}
+		if !strings.Contains(res.TSCode, "a.parentId = null;") {
+			t.Errorf("TS output should apply line-above ts field override:\n%s", res.TSCode)
+		}
+	})
+
+	t.Run("value_go_and_default_names", func(t *testing.T) {
+		src := `
+# lomorf:bind go="example.com/pb" ts="./pb"
+class line_item:
+    sku: str
+
+def make_item(sku: str) -> line_item:
+    item: line_item = line_item()
+    item.sku = sku
+    return item
+`
+		res, err := transpiler.TranspileSource("items.py", src, transpiler.Options{
+			GoPackage: "items",
+			EmitGo:    true,
+			EmitTS:    true,
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !strings.Contains(res.GoCode, `pb "example.com/pb"`) || !strings.Contains(res.GoCode, "pb.LineItem{}") {
+			t.Errorf("expected default Go value binding pb.LineItem, got:\n%s", res.GoCode)
+		}
+		if !strings.Contains(res.TSCode, `import type { line_item } from "./pb";`) {
+			t.Errorf("expected default TS binding line_item, got:\n%s", res.TSCode)
+		}
+	})
+
+	t.Run("partial_bindings", func(t *testing.T) {
+		src := `
+# lomorf:bind go="example.com/goonly:GoOnly"
+class GoOnly:
+    name: str
+
+# lomorf:bind ts="./tsonly:TsOnly"
+class TsOnly:
+    code: int
+
+def use_both(g: GoOnly, t: TsOnly) -> str:
+    return g.name
+`
+		res, err := transpiler.TranspileSource("partial.py", src, transpiler.Options{
+			GoPackage: "partial",
+			EmitGo:    true,
+			EmitTS:    true,
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if strings.Contains(res.GoCode, "type GoOnly struct") {
+			t.Errorf("GoOnly struct should not be emitted in Go:\n%s", res.GoCode)
+		}
+		if !strings.Contains(res.GoCode, "type TsOnly struct") {
+			t.Errorf("TsOnly struct should be emitted in Go:\n%s", res.GoCode)
+		}
+		if !strings.Contains(res.TSCode, "export interface GoOnly") {
+			t.Errorf("GoOnly interface should be emitted in TS:\n%s", res.TSCode)
+		}
+		if strings.Contains(res.TSCode, "export interface TsOnly") {
+			t.Errorf("TsOnly interface should not be emitted in TS:\n%s", res.TSCode)
+		}
+	})
+
+	t.Run("same_package_go_and_ambient_ts", func(t *testing.T) {
+		src := `
+# lomorf:bind go="*:LocalAsset" ts=":AmbientAsset"
+class Asset:
+    id: str
+
+def get_id(a: Asset) -> str:
+    return a.id
+`
+		res, err := transpiler.TranspileSource("local.py", src, transpiler.Options{
+			GoPackage: "local",
+			EmitGo:    true,
+			EmitTS:    true,
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if strings.Contains(res.GoCode, "import (") || strings.Contains(res.GoCode, "type LocalAsset") {
+			t.Errorf("same-package Go binding should not emit import or struct:\n%s", res.GoCode)
+		}
+		if !strings.Contains(res.GoCode, "func GetId(a *LocalAsset) string") {
+			t.Errorf("expected *LocalAsset parameter in Go:\n%s", res.GoCode)
+		}
+		if strings.Contains(res.TSCode, "import type") || strings.Contains(res.TSCode, "export interface") {
+			t.Errorf("ambient TS binding should not emit import or interface:\n%s", res.TSCode)
+		}
+		if !strings.Contains(res.TSCode, "export function get_id(a: AmbientAsset): string") {
+			t.Errorf("expected AmbientAsset parameter in TS:\n%s", res.TSCode)
+		}
+	})
+
+	t.Run("unused_bound_class_no_imports", func(t *testing.T) {
+		src := `
+# lomorf:bind go="*example.com/unused:Unused" ts="./unused:Unused"
+class Unused:
+    id: str
+
+def add(a: int, b: int) -> int:
+    return a + b
+`
+		res, err := transpiler.TranspileSource("unused.py", src, transpiler.Options{
+			GoPackage: "unused",
+			EmitGo:    true,
+			EmitTS:    true,
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if strings.Contains(res.GoCode, "example.com/unused") {
+			t.Errorf("unused bound class should not emit Go import:\n%s", res.GoCode)
+		}
+		if strings.Contains(res.TSCode, "./unused") {
+			t.Errorf("unused bound class should not emit TS import:\n%s", res.TSCode)
+		}
+	})
+
+	t.Run("import_alias_disambiguation", func(t *testing.T) {
+		src := `
+# lomorf:bind go="example.com/a/pb:Item" ts="./a:Item"
+class ItemA:
+    id: str
+
+# lomorf:bind go="example.com/b/pb:Item" ts="./b:Item"
+class ItemB:
+    id: str
+
+# lomorf:bind ts="./a:Extra"
+class Extra:
+    id: str
+
+class Item:
+    id: str
+
+def combine(pb: str, a: ItemA, b: ItemB, e: Extra, local: Item) -> str:
+    return pb + a.id + b.id + e.id + local.id
+`
+		res, err := transpiler.TranspileSource("alias.py", src, transpiler.Options{
+			GoPackage: "alias",
+			EmitGo:    true,
+			EmitTS:    true,
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !strings.Contains(res.GoCode, `pb2 "example.com/a/pb"`) || !strings.Contains(res.GoCode, `pb3 "example.com/b/pb"`) {
+			t.Errorf("expected Go import alias disambiguation avoiding param 'pb':\n%s", res.GoCode)
+		}
+		if !strings.Contains(res.TSCode, `import type { Item as Item_2, Extra } from "./a";`) {
+			t.Errorf("expected grouped TS import with alias avoiding local class Item:\n%s", res.TSCode)
+		}
+		if !strings.Contains(res.TSCode, `import type { Item as Item_3 } from "./b";`) {
+			t.Errorf("expected disambiguated second TS import:\n%s", res.TSCode)
+		}
+	})
+
+	t.Run("multifile_and_subfolder_namespace", func(t *testing.T) {
+		dir := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(dir, "billing"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		modelsPy := `
+# lomorf:bind go="*example.com/pb:Asset" ts="./pb:Asset"
+class Asset:
+    id: str
+`
+		billingPy := `
+# lomorf:bind go="*example.com/billingpb:Item" ts="./billing_pb:Item"
+class Item:
+    sku: str
+`
+		mainPy := `
+from models import Asset
+import billing
+
+def check(a: Asset) -> billing.Item:
+    it: billing.Item = billing.Item()
+    it.sku = a.id
+    return it
+`
+		if err := os.WriteFile(filepath.Join(dir, "models.py"), []byte(modelsPy), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "billing", "models.py"), []byte(billingPy), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "main.py"), []byte(mainPy), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		res, err := transpiler.TranspileDir(dir, "", "", transpiler.Options{
+			GoPackage: "multi",
+			EmitGo:    true,
+			EmitTS:    true,
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !strings.Contains(res.GoCode, "func (_ns_billing) Item() *billingpb.Item") {
+			t.Errorf("expected namespaced Go constructor returning *billingpb.Item:\n%s", res.GoCode)
+		}
+		if !strings.Contains(res.GoCode, "func Check(a *pb.Asset) *billingpb.Item") {
+			t.Errorf("expected imported Asset binding in Go signature:\n%s", res.GoCode)
+		}
+		if strings.Contains(res.TSCode, "export namespace billing") {
+			t.Errorf("bound-only namespace should not emit empty TS namespace block:\n%s", res.TSCode)
+		}
+		if !strings.Contains(res.TSCode, "function _ns_billing_Item(): Item") {
+			t.Errorf("expected namespaced TS factory returning bound Item:\n%s", res.TSCode)
+		}
+	})
+}
+
+func TestExternalTypeBindingE2E(t *testing.T) {
+	tmpDir := t.TempDir()
+
+	// 1. Transpile Python source with proto-like pointer Go binding + camelCase TS binding
+	pyDir := filepath.Join(tmpDir, "py")
+	if err := os.MkdirAll(pyDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	pySrc := `# lomorf:bind go="*e2e/pb:Asset" ts="./asset_pb:Asset"
+class Asset:
+    id: str
+    type_: str  # lomorf:bind go="Type" ts="type"
+    # lomorf:bind ts="parentId"
+    parent_id: str | None
+
+def is_bindable(asset: Asset) -> bool:
+    return asset.type_ == "a" or asset.type_ == "c"
+
+def find_bindable_ancestor(asset: Asset, all_assets: dict[str, Asset]) -> Asset | None:
+    if asset.parent_id is None:
+        return None
+    parent: Asset = all_assets[asset.parent_id]
+    if is_bindable(parent):
+        return parent
+    return find_bindable_ancestor(parent, all_assets)
+
+def make_root(id: str) -> Asset:
+    a: Asset = Asset()
+    a.id = id
+    a.type_ = "a"
+    a.parent_id = None
+    return a
+`
+	if err := os.WriteFile(filepath.Join(pyDir, "logic.py"), []byte(pySrc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := transpiler.TranspileDir(pyDir, "", "", transpiler.Options{
+		GoPackage: "logic",
+		EmitGo:    true,
+		EmitTS:    true,
+	})
+	if err != nil {
+		t.Fatalf("failed to transpile bound source: %v", err)
+	}
+
+	// 2. Python direct execution (confirms # lomorf:bind stays 100% runnable)
+	pyRunner := `import json, sys
+sys.path.insert(0, ` + `"` + pyDir + `"` + `)
+import logic
+
+def make(id, t, pid):
+    a = logic.Asset()
+    a.id = id
+    a.type_ = t
+    a.parent_id = pid
+    return a
+
+assets = {
+    "root": make("root", "a", None),
+    "mid": make("mid", "b", "root"),
+    "leaf": make("leaf", "b", "mid"),
+}
+anc = logic.find_bindable_ancestor(assets["leaf"], assets)
+made = logic.make_root("gen")
+print(json.dumps({"ancestor": anc.id if anc is not None else None, "made_id": made.id, "made_type": made.type_}))
+`
+	pyCmd := exec.Command("python3", "-c", pyRunner)
+	pyOutBytes, err := pyCmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("python run failed: %v\n%s", err, string(pyOutBytes))
+	}
+	pyOut := strings.TrimSpace(strings.ReplaceAll(string(pyOutBytes), ": ", ":"))
+	pyOut = strings.ReplaceAll(pyOut, ", ", ",")
+
+	// 3. Go E2E with simulated protobuf struct containing sync.Mutex (must not copy by value!)
+	goDir := filepath.Join(tmpDir, "go_e2e")
+	if err := os.MkdirAll(filepath.Join(goDir, "pb"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(goDir, "logic"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(goDir, "go.mod"), []byte("module e2e\n\ngo 1.21\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	pbSrc := `package pb
+
+import "sync"
+
+type Asset struct {
+	mu       sync.Mutex
+	unknown  []byte
+	Id       string
+	Type     string
+	ParentId *string
+}
+`
+	if err := os.WriteFile(filepath.Join(goDir, "pb", "asset.pb.go"), []byte(pbSrc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(goDir, "logic", "logic.go"), []byte(res.GoCode), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	goMain := `package main
+
+import (
+	"encoding/json"
+	"fmt"
+
+	"e2e/logic"
+	"e2e/pb"
+)
+
+func strPtr(s string) *string { return &s }
+
+func main() {
+	assets := map[string]*pb.Asset{
+		"root": {Id: "root", Type: "a", ParentId: nil},
+		"mid":  {Id: "mid", Type: "b", ParentId: strPtr("root")},
+		"leaf": {Id: "leaf", Type: "b", ParentId: strPtr("mid")},
+	}
+	anc := logic.FindBindableAncestor(assets["leaf"], assets)
+	var ancId any
+	if anc != nil {
+		ancId = anc.Id
+	}
+	made := logic.MakeRoot("gen")
+	out := map[string]any{"ancestor": ancId, "made_id": made.Id, "made_type": made.Type}
+	b, _ := json.Marshal(out)
+	fmt.Println(string(b))
+}
+`
+	if err := os.WriteFile(filepath.Join(goDir, "main.go"), []byte(goMain), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	vetCmd := exec.Command("go", "vet", "./...")
+	vetCmd.Dir = goDir
+	if vetOut, err := vetCmd.CombinedOutput(); err != nil {
+		t.Fatalf("go vet failed on proto-bound generated code: %v\n%s\nCode:\n%s", err, string(vetOut), res.GoCode)
+	}
+	goCmd := exec.Command("go", "run", ".")
+	goCmd.Dir = goDir
+	goOutBytes, err := goCmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("go run failed on proto-bound generated code: %v\n%s\nCode:\n%s", err, string(goOutBytes), res.GoCode)
+	}
+	goOut := strings.TrimSpace(string(goOutBytes))
+
+	// 4. TypeScript E2E with simulated proto interface
+	tsDir := filepath.Join(tmpDir, "ts_e2e")
+	if err := os.MkdirAll(tsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	assetPBSrc := `export interface Asset {
+  id: string;
+  type: string;
+  parentId: string | null;
+}
+`
+	if err := os.WriteFile(filepath.Join(tsDir, "asset_pb.ts"), []byte(assetPBSrc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tsDir, "logic.ts"), []byte(res.TSCode), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	tsMain := `import { find_bindable_ancestor, make_root } from "./logic.ts";
+import type { Asset } from "./asset_pb.ts";
+
+const assets = new Map<string, Asset>([
+  ["root", { id: "root", type: "a", parentId: null }],
+  ["mid", { id: "mid", type: "b", parentId: "root" }],
+  ["leaf", { id: "leaf", type: "b", parentId: "mid" }],
+]);
+const anc = find_bindable_ancestor(assets.get("leaf")!, assets);
+const made = make_root("gen");
+console.log(JSON.stringify({ ancestor: anc !== null ? anc.id : null, made_id: made.id, made_type: made.type }));
+`
+	if err := os.WriteFile(filepath.Join(tsDir, "main.ts"), []byte(tsMain), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	nodeCmd := exec.Command("node", "main.ts")
+	nodeCmd.Dir = tsDir
+	tsOutBytes, err := nodeCmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("node run failed on bound TS code: %v\n%s\nCode:\n%s", err, string(tsOutBytes), res.TSCode)
+	}
+	tsOut := strings.TrimSpace(string(tsOutBytes))
+
+	want := `{"ancestor":"root","made_id":"gen","made_type":"a"}`
+	if pyOut != want || goOut != want || tsOut != want {
+		t.Fatalf("external binding parity mismatch (want %s):\n  py: %s\n  go: %s\n  ts: %s", want, pyOut, goOut, tsOut)
+	}
+
+	// 5. Same-package Go binding E2E
+	samePkgPyDir := filepath.Join(tmpDir, "same_py")
+	if err := os.MkdirAll(samePkgPyDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	samePkgPy := `# lomorf:bind go=":ExistingAsset"
+class Asset:
+    id: str
+
+def get_asset_id(a: Asset) -> str:
+    return a.id
+`
+	if err := os.WriteFile(filepath.Join(samePkgPyDir, "same.py"), []byte(samePkgPy), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sameRes, err := transpiler.TranspileDir(samePkgPyDir, "", "", transpiler.Options{
+		GoPackage: "samepkg",
+		EmitGo:    true,
+		EmitTS:    false,
+	})
+	if err != nil {
+		t.Fatalf("failed to transpile same-package binding: %v", err)
+	}
+	sameGoDir := filepath.Join(tmpDir, "same_go")
+	if err := os.MkdirAll(filepath.Join(sameGoDir, "samepkg"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sameGoDir, "go.mod"), []byte("module samee2e\n\ngo 1.21\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sameGoDir, "samepkg", "existing.go"), []byte("package samepkg\n\ntype ExistingAsset struct {\n\tId string\n}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sameGoDir, "samepkg", "gen.go"), []byte(sameRes.GoCode), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sameMain := `package main
+
+import (
+	"fmt"
+	"samee2e/samepkg"
+)
+
+func main() {
+	fmt.Println(samepkg.GetAssetId(samepkg.ExistingAsset{Id: "ok"}))
+}
+`
+	if err := os.WriteFile(filepath.Join(sameGoDir, "main.go"), []byte(sameMain), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sameCmd := exec.Command("go", "run", ".")
+	sameCmd.Dir = sameGoDir
+	sameOut, err := sameCmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("same-package Go binding run failed: %v\n%s\nCode:\n%s", err, string(sameOut), sameRes.GoCode)
+	}
+	if strings.TrimSpace(string(sameOut)) != "ok" {
+		t.Fatalf("same-package Go binding got %q, want \"ok\"", string(sameOut))
+	}
+}
+
+func TestEndToEndParityTest7(t *testing.T) {
+	res, err := transpiler.TranspileDir(filepath.Join("tests", "py", "test7"), "", "", transpiler.Options{
+		GoPackage: "test7",
+		EmitGo:    true,
+		EmitTS:    true,
+	})
+	if err != nil {
+		t.Fatalf("failed to transpile tests/py/test7: %v", err)
+	}
+
+	wantGoBytes, err := os.ReadFile(filepath.Join("tests", "out", "test7", "test7.go"))
+	if err != nil {
+		t.Fatalf("failed to read tests/out/test7/test7.go: %v", err)
+	}
+	if res.GoCode != string(wantGoBytes) {
+		t.Errorf("tests/out/test7/test7.go is out of date with tests/py/test7:\n--- got ---\n%s\n--- want ---\n%s", res.GoCode, string(wantGoBytes))
+	}
+
+	wantTSBytes, err := os.ReadFile(filepath.Join("tests", "out", "test7", "test7.ts"))
+	if err != nil {
+		t.Fatalf("failed to read tests/out/test7/test7.ts: %v", err)
+	}
+	if res.TSCode != string(wantTSBytes) {
+		t.Errorf("tests/out/test7/test7.ts is out of date with tests/py/test7:\n--- got ---\n%s\n--- want ---\n%s", res.TSCode, string(wantTSBytes))
+	}
+
+	// 1. Go execution directly against generated tests/out/test7 package + proto-like pb package
+	strPtr := func(s string) *string { return &s }
+	allAssets := map[string]*pb.Asset{
+		"root": {Id: "root", Type: test7.AssetTypeA, ParentId: nil},
+		"mid":  {Id: "mid", Type: test7.AssetTypeB, ParentId: strPtr("root")},
+		"leaf": {Id: "leaf", Type: test7.AssetTypeC, ParentId: strPtr("mid")},
+		"free": {Id: "free", Type: test7.AssetTypeB, ParentId: nil},
+	}
+	type checkJSON struct {
+		AssetID    string  `json:"asset_id"`
+		Bindable   bool    `json:"bindable"`
+		AncestorID *string `json:"ancestor_id"`
+	}
+	goResults := []checkJSON{}
+	for _, id := range []string{"root", "mid", "leaf", "free"} {
+		r := test7.EvaluateAsset(allAssets[id], allAssets)
+		goResults = append(goResults, checkJSON{
+			AssetID:    r.AssetId,
+			Bindable:   r.Bindable,
+			AncestorID: r.AncestorId,
+		})
+	}
+	goBytes, err := json.Marshal(goResults)
+	if err != nil {
+		t.Fatal(err)
+	}
+	goOut := string(goBytes)
+
+	// 2. TypeScript execution directly against generated tests/out/test7/test7.ts + ./asset_pb.ts
+	tsDir := t.TempDir()
+	absOutDir, err := filepath.Abs(filepath.Join("tests", "out", "test7", "test7.ts"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tsMain := `import { evaluateAsset, asset_type_a, asset_type_b, asset_type_c } from "` + absOutDir + `";
+import type { Asset } from "` + filepath.Join(filepath.Dir(absOutDir), "asset_pb.ts") + `";
+
+const assets = new Map<string, Asset>([
+  ["root", { id: "root", type: asset_type_a, parentId: null }],
+  ["mid", { id: "mid", type: asset_type_b, parentId: "root" }],
+  ["leaf", { id: "leaf", type: asset_type_c, parentId: "mid" }],
+  ["free", { id: "free", type: asset_type_b, parentId: null }],
+]);
+const results = ["root", "mid", "leaf", "free"].map((id) => evaluateAsset(assets.get(id)!, assets));
+console.log(JSON.stringify(results));
+`
+	if err := os.WriteFile(filepath.Join(tsDir, "main.ts"), []byte(tsMain), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	nodeCmd := exec.Command("node", "main.ts")
+	nodeCmd.Dir = tsDir
+	tsOutBytes, err := nodeCmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("node run failed on tests/out/test7/test7.ts: %v\n%s", err, string(tsOutBytes))
+	}
+	tsOut := strings.TrimSpace(string(tsOutBytes))
+
+	// 3. Python execution directly against tests/py/test7/test7.py
+	pyRunner := `import json, sys
+sys.path.insert(0, "tests/py/test7")
+import test7
+
+def make(id, t, pid):
+    a = test7.Asset()
+    a.id = id
+    a.type_ = t
+    a.parent_id = pid
+    return a
+
+assets = {
+    "root": make("root", test7.asset_type_a, None),
+    "mid": make("mid", test7.asset_type_b, "root"),
+    "leaf": make("leaf", test7.asset_type_c, "mid"),
+    "free": make("free", test7.asset_type_b, None),
+}
+results = []
+for id in ["root", "mid", "leaf", "free"]:
+    r = test7.evaluateAsset(assets[id], assets)
+    results.append({"asset_id": r.asset_id, "bindable": r.bindable, "ancestor_id": r.ancestor_id})
+print(json.dumps(results))
+`
+	pyCmd := exec.Command("python3", "-c", pyRunner)
+	pyOutBytes, err := pyCmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("python run failed on tests/py/test7/test7.py: %v\n%s", err, string(pyOutBytes))
+	}
+	pyOut := strings.TrimSpace(strings.ReplaceAll(string(pyOutBytes), ": ", ":"))
+	pyOut = strings.ReplaceAll(pyOut, ", ", ",")
+
+	want := `[{"asset_id":"root","bindable":true,"ancestor_id":null},{"asset_id":"mid","bindable":false,"ancestor_id":"root"},{"asset_id":"leaf","bindable":true,"ancestor_id":"root"},{"asset_id":"free","bindable":false,"ancestor_id":null}]`
+	if goOut != want || tsOut != want || pyOut != want {
+		t.Fatalf("test7 parity mismatch (want %s):\n  go: %s\n  ts: %s\n  py: %s", want, goOut, tsOut, pyOut)
 	}
 }

@@ -59,6 +59,31 @@ Place `.py` files inside 1-level subfolders under your input folder (e.g., `bill
 
 Different subfolder namespaces can safely declare structs, constants, and functions with the same short names (e.g., `billing.Item` and `inventory.Item`, `billing.validate()` and `inventory.validate()`). See `tests/py/test5/` for a working example.
 
+### 4. External Type Bindings (`# lomorf:bind`)
+
+Bind a Python `class` to an already-existing Go struct (e.g., generated from Protobuf) and/or TypeScript type using `# lomorf:bind` comment directives. The Python file remains valid and runnable on its own.
+
+```python
+# lomorf:bind go="*github.com/org/repo/gen/assetpb:Asset" ts="./gen/asset_pb:Asset"
+class Asset:
+    id: str
+    type_: str  # lomorf:bind go="Type" ts="type"
+    # lomorf:bind ts="parentId"
+    parent_id: str | None
+```
+
+- **Go spec (`go="[ * ][ import/path ][ :TypeName ]"`)**:
+  - Prefix with `*` for pointer types (recommended for `protoc-gen-go` structs so both `Asset` and `Asset | None` map to `*assetpb.Asset` with direct `nil`/`==` comparisons and `&assetpb.Asset{}` instantiation).
+  - Omit `:TypeName` to default to the PascalCase Python class name.
+  - Use an empty import path with a colon for same-package types (e.g., `go=":Asset"` or `go="*:Asset"` — no `import` is emitted).
+- **TypeScript spec (`ts="[ module/path ][ :TypeName ]"`)**:
+  - Emits `import type { ... } from "module/path";` (grouped and alias-disambiguated automatically).
+  - Omit `:TypeName` to default to the Python class name.
+  - Use an empty module path with a colon for ambient/same-file types (e.g., `ts=":Asset"` — no `import type` is emitted).
+- **Partial bindings**: Specify only `go` or only `ts`; the omitted language generates the struct/interface normally.
+- **Unbound classes**: Classes without `# lomorf:bind` continue to be generated as Go structs and TypeScript interfaces.
+- **Field overrides**: Place `# lomorf:bind go="FieldName" ts="fieldName"` inline or on the line(s) above a field to override its emitted Go/TypeScript property name.
+
 ### Flags
 
 | Flag | Modes | Description |

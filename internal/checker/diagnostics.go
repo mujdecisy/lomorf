@@ -27,6 +27,7 @@ const (
 	ErrMissingReturn        ErrorCode = "MISSING_RETURN"
 	ErrInvalidControlFlow   ErrorCode = "INVALID_CONTROL_FLOW"
 	ErrInvalidCall          ErrorCode = "INVALID_CALL"
+	ErrInvalidBinding       ErrorCode = "INVALID_BINDING"
 )
 
 type Diagnostic struct {

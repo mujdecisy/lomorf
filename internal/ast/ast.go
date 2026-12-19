@@ -51,21 +51,37 @@ type ImportStmt struct {
 func (s *ImportStmt) Position() lexer.Position { return s.Pos }
 func (s *ImportStmt) stmtNode()                {}
 
-type FieldDecl struct {
+type Directive struct {
 	Pos     lexer.Position
-	Name    string
-	Type    *TypeExpr
-	Default Expr // optional
+	Payload string
+}
+
+type MisplacedDirectiveStmt struct {
+	Pos     lexer.Position
+	Payload string
+}
+
+func (s *MisplacedDirectiveStmt) Position() lexer.Position { return s.Pos }
+func (s *MisplacedDirectiveStmt) stmtNode()                {}
+
+type FieldDecl struct {
+	Pos        lexer.Position
+	Name       string
+	Type       *TypeExpr
+	Default    Expr // optional
+	Directives []Directive
 }
 
 func (f *FieldDecl) Position() lexer.Position { return f.Pos }
 
 type ClassDecl struct {
-	Pos     lexer.Position
-	Name    string
-	Bases   []string
-	Fields  []*FieldDecl
-	Methods []*FuncDecl
+	Pos                 lexer.Position
+	Name                string
+	Bases               []string
+	Fields              []*FieldDecl
+	Methods             []*FuncDecl
+	Directives          []Directive
+	MisplacedDirectives []Directive
 }
 
 func (s *ClassDecl) Position() lexer.Position { return s.Pos }

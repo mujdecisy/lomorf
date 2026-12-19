@@ -99,8 +99,14 @@ func (l *Lexer) run() error {
 			continue
 		}
 
-		// Comments are stripped (not needed in transpilation)
+		// Comments are stripped (except # lomorf:bind directives at parenDepth 0)
 		if ch == '#' {
+			if l.parenDepth == 0 && l.isDirectiveComment() {
+				payload := l.readDirective()
+				l.emit(TokenDirective, payload, pos)
+				l.hasTokensOn = true
+				continue
+			}
 			for l.pos < len(l.src) && l.peek() != '\n' {
 				l.advance()
 			}
@@ -211,7 +217,7 @@ func (l *Lexer) handleIndentation() error {
 			l.atLineStart = false
 			return nil
 		}
-		if l.peek() == '#' {
+		if l.peek() == '#' && !l.isDirectiveComment() {
 			for l.pos < len(l.src) && l.peek() != '\n' {
 				l.advance()
 			}
@@ -242,6 +248,44 @@ func (l *Lexer) handleIndentation() error {
 		return nil
 	}
 	return nil
+}
+
+func (l *Lexer) isDirectiveComment() bool {
+	if l.peek() != '#' {
+		return false
+	}
+	i := l.pos + 1
+	for i < len(l.src) && (l.src[i] == ' ' || l.src[i] == '\t') {
+		i++
+	}
+	const prefix = "lomorf:bind"
+	prefixRunes := []rune(prefix)
+	if i+len(prefixRunes) > len(l.src) {
+		return false
+	}
+	for j, r := range prefixRunes {
+		if l.src[i+j] != r {
+			return false
+		}
+	}
+	after := i + len(prefixRunes)
+	if after == len(l.src) {
+		return true
+	}
+	next := l.src[after]
+	return next == '\n' || next == ' ' || next == '\t'
+}
+
+func (l *Lexer) readDirective() string {
+	var b strings.Builder
+	for l.pos < len(l.src) && l.peek() != '\n' {
+		b.WriteRune(l.advance())
+	}
+	raw := b.String()
+	raw = strings.TrimPrefix(raw, "#")
+	raw = strings.TrimLeft(raw, " \t")
+	raw = strings.TrimPrefix(raw, "lomorf:bind")
+	return strings.TrimSpace(raw)
 }
 
 func (l *Lexer) readString() (string, error) {

@@ -3,6 +3,8 @@ package checker
 import (
 	"fmt"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/mujdecisy/lomorf/internal/ast"
 	"github.com/mujdecisy/lomorf/internal/lexer"
@@ -35,10 +37,41 @@ var reservedTypeNames = map[string]bool{
 	"list": true, "set": true, "dict": true, "tuple": true,
 }
 
+var goReservedKeywords = map[string]bool{
+	"break": true, "default": true, "func": true, "interface": true, "select": true,
+	"case": true, "defer": true, "go": true, "map": true, "struct": true,
+	"chan": true, "else": true, "goto": true, "package": true, "switch": true,
+	"const": true, "fallthrough": true, "if": true, "range": true, "type": true,
+	"continue": true, "for": true, "import": true, "return": true, "var": true,
+}
+
+var tsReservedKeywords = map[string]bool{
+	"break": true, "case": true, "catch": true, "class": true, "const": true,
+	"continue": true, "debugger": true, "default": true, "delete": true, "do": true,
+	"else": true, "enum": true, "export": true, "extends": true, "false": true,
+	"finally": true, "for": true, "function": true, "if": true, "import": true,
+	"in": true, "instanceof": true, "new": true, "null": true, "return": true,
+	"super": true, "switch": true, "this": true, "throw": true, "true": true,
+	"try": true, "typeof": true, "var": true, "void": true, "while": true, "with": true,
+}
+
+type GoTypeBinding struct {
+	ImportPath string // empty for same-package Go binding (`go=":Asset"`)
+	TypeName   string // Go type name
+	IsPointer  bool   // true for pointer binding (`go="*pkg:Asset"`)
+}
+
+type TSTypeBinding struct {
+	ImportPath string // empty for ambient TS binding (`ts=":Asset"`)
+	TypeName   string // TS type name
+}
+
 type FieldInfo struct {
-	Name string
-	Type *Type
-	Decl *ast.FieldDecl
+	Name   string
+	GoName string // optional override from # lomorf:bind go="..."
+	TSName string // optional override from # lomorf:bind ts="..."
+	Type   *Type
+	Decl   *ast.FieldDecl
 }
 
 type ClassInfo struct {
@@ -47,6 +80,8 @@ type ClassInfo struct {
 	Fields     []*FieldInfo
 	FieldIndex map[string]*FieldInfo
 	Decl       *ast.ClassDecl
+	GoBinding  *GoTypeBinding
+	TSBinding  *TSTypeBinding
 }
 
 type ParamInfo struct {
@@ -240,6 +275,8 @@ func (c *Checker) run() {
 		switch s := stmt.(type) {
 		case *ast.ImportStmt:
 			continue
+		case *ast.MisplacedDirectiveStmt:
+			c.addError(s.Pos, ErrInvalidBinding, "# lomorf:bind directive can only be placed on a class declaration or class field")
 		case *ast.UnsupportedStmt:
 			c.addError(s.Pos, ErrUnsupportedConstruct, "%s", s.Detail)
 		case *ast.ClassDecl:
@@ -260,11 +297,33 @@ func (c *Checker) run() {
 					c.addError(m.Pos, ErrUnsupportedConstruct, "methods on class %q (%q) are not supported; use standalone typed functions", s.Name, m.Name)
 				}
 			}
+			for _, md := range s.MisplacedDirectives {
+				c.addError(md.Pos, ErrInvalidBinding, "# lomorf:bind directive inside class %q can only be placed on a field declaration", s.Name)
+			}
 			info := &ClassInfo{
 				Namespace:  c.checked.Namespace,
 				Name:       s.Name,
 				FieldIndex: make(map[string]*FieldInfo),
 				Decl:       s,
+			}
+			if len(s.Directives) > 0 {
+				goVal, tsVal, hasGo, hasTS := c.mergeBindDirectives(s.Directives)
+				if hasGo {
+					gb, err := parseGoTypeBinding(goVal, s.Name)
+					if err != nil {
+						c.addError(s.Directives[0].Pos, ErrInvalidBinding, "invalid go binding on class %q: %v", s.Name, err)
+					} else {
+						info.GoBinding = gb
+					}
+				}
+				if hasTS {
+					tb, err := parseTSTypeBinding(tsVal, s.Name)
+					if err != nil {
+						c.addError(s.Directives[0].Pos, ErrInvalidBinding, "invalid ts binding on class %q: %v", s.Name, err)
+					} else {
+						info.TSBinding = tb
+					}
+				}
 			}
 			c.checked.Classes[s.Name] = info
 			c.checked.LocalClasses[s.Name] = info
@@ -295,6 +354,25 @@ func (c *Checker) run() {
 					c.addError(f.Pos, ErrUnsupportedConstruct, "default field value on %s.%s is not supported", s.Name, f.Name)
 				}
 				fi := &FieldInfo{Name: f.Name, Type: ft, Decl: f}
+				if len(f.Directives) > 0 {
+					goVal, tsVal, hasGo, hasTS := c.mergeBindDirectives(f.Directives)
+					if hasGo {
+						if !isValidGoIdent(goVal) {
+							c.addError(f.Directives[0].Pos, ErrInvalidBinding, "invalid go field name %q on %s.%s", goVal, s.Name, f.Name)
+						} else if info.GoBinding != nil && info.GoBinding.ImportPath != "" && !isExportedGoIdent(goVal) {
+							c.addError(f.Directives[0].Pos, ErrInvalidBinding, "go field name %q on externally bound %s.%s must be exported (start with an uppercase letter)", goVal, s.Name, f.Name)
+						} else {
+							fi.GoName = goVal
+						}
+					}
+					if hasTS {
+						if !isValidTSIdent(tsVal) {
+							c.addError(f.Directives[0].Pos, ErrInvalidBinding, "invalid ts field name %q on %s.%s", tsVal, s.Name, f.Name)
+						} else {
+							fi.TSName = tsVal
+						}
+					}
+				}
 				info.Fields = append(info.Fields, fi)
 				info.FieldIndex[f.Name] = fi
 			}
@@ -357,7 +435,7 @@ func (c *Checker) run() {
 	}
 	for _, stmt := range c.mod.Stmts {
 		switch s := stmt.(type) {
-		case *ast.ImportStmt, *ast.UnsupportedStmt, *ast.ClassDecl, *ast.FuncDecl, *ast.PassStmt:
+		case *ast.ImportStmt, *ast.MisplacedDirectiveStmt, *ast.UnsupportedStmt, *ast.ClassDecl, *ast.FuncDecl, *ast.PassStmt:
 			continue
 		case *ast.AssignStmt:
 			c.checkTopLevelAssign(s, globalScope)
@@ -882,6 +960,8 @@ func (c *Checker) checkStmt(stmt ast.Stmt, sc *scope) {
 	switch s := stmt.(type) {
 	case *ast.ImportStmt:
 		c.addError(s.Pos, ErrNoImports, "imports are only allowed at module top level")
+	case *ast.MisplacedDirectiveStmt:
+		c.addError(s.Pos, ErrInvalidBinding, "# lomorf:bind directive can only be placed on a class declaration or class field")
 	case *ast.UnsupportedStmt:
 		c.addError(s.Pos, ErrUnsupportedConstruct, "%s", s.Detail)
 	case *ast.ClassDecl:
@@ -1121,12 +1201,29 @@ func (c *Checker) checkLocalAssign(s *ast.AssignStmt, sc *scope) {
 		}
 
 	case *ast.AttrExpr:
-		fieldType := c.checkAttrExpr(tgt, sc)
+		var fieldType *Type
+		if s.Op == "=" {
+			prevInNone := c.inNoneCheck
+			c.inNoneCheck = true
+			fieldType = c.checkAttrExpr(tgt, sc)
+			c.inNoneCheck = prevInNone
+		} else {
+			fieldType = c.checkAttrExpr(tgt, sc)
+		}
 		valType := c.checkExpr(s.Value, sc, fieldType)
 		if s.Op != "=" {
 			c.checkAugmentedOp(s.Pos, s.Op, fieldType, valType)
-		} else if fieldType.Kind != KindUnknown && valType.Kind != KindUnknown && !fieldType.Equals(valType) {
-			c.addError(s.Value.Position(), ErrTypeMismatch, "cannot assign %s to field %q of type %s", valType.String(), tgt.Attr, fieldType.String())
+		} else {
+			if fieldType.Kind != KindUnknown && valType.Kind != KindUnknown {
+				if !valType.AssignableTo(fieldType) {
+					c.addError(s.Value.Position(), ErrTypeMismatch, "cannot assign %s to field %q of type %s", valType.String(), tgt.Attr, fieldType.String())
+				} else if fieldType.Kind == KindOptional && valType.Kind != KindOptional && valType.Kind != KindNone {
+					c.checked.WrapOptional[s.Value] = true
+				}
+			}
+			if path, ok := exprPathKey(tgt); ok {
+				invalidatePath(c.nonNullPaths, path)
+			}
 		}
 
 	default:
@@ -2176,4 +2273,261 @@ func (c *Checker) checkMethodCall(e *ast.CallExpr, attr *ast.AttrExpr, sc *scope
 		c.addError(attr.Pos, ErrUnknownMethod, "type %s has no method %q", objType.String(), attr.Attr)
 		return TypeUnknown
 	}
+}
+
+func parseBindPayload(payload string) (map[string]string, error) {
+	s := strings.TrimSpace(payload)
+	if s == "" {
+		return nil, fmt.Errorf("empty # lomorf:bind directive (expected go=\"...\" and/or ts=\"...\")")
+	}
+
+	out := make(map[string]string)
+	i := 0
+	for i < len(s) {
+		for i < len(s) && (s[i] == ' ' || s[i] == '\t') {
+			i++
+		}
+		if i >= len(s) {
+			break
+		}
+
+		// Parse key
+		keyStart := i
+		for i < len(s) && (s[i] == '_' || (s[i] >= 'a' && s[i] <= 'z') || (s[i] >= 'A' && s[i] <= 'Z') || (s[i] >= '0' && s[i] <= '9')) {
+			i++
+		}
+		if i == keyStart {
+			return nil, fmt.Errorf("expected key (go or ts) near %q", s[i:])
+		}
+		key := s[keyStart:i]
+		if key != "go" && key != "ts" {
+			return nil, fmt.Errorf("unknown binding key %q (only \"go\" and \"ts\" are supported)", key)
+		}
+		if _, dup := out[key]; dup {
+			return nil, fmt.Errorf("duplicate binding key %q", key)
+		}
+
+		for i < len(s) && (s[i] == ' ' || s[i] == '\t') {
+			i++
+		}
+		if i >= len(s) || s[i] != '=' {
+			return nil, fmt.Errorf("expected '=' after binding key %q", key)
+		}
+		i++
+		for i < len(s) && (s[i] == ' ' || s[i] == '\t') {
+			i++
+		}
+		if i >= len(s) || (s[i] != '"' && s[i] != '\'') {
+			return nil, fmt.Errorf("binding value for %q must be a quoted string", key)
+		}
+		quote := s[i]
+		i++
+
+		var val strings.Builder
+		closed := false
+		for i < len(s) {
+			ch := s[i]
+			i++
+			if ch == '\\' {
+				if i >= len(s) {
+					return nil, fmt.Errorf("unterminated escape sequence in binding value for %q", key)
+				}
+				esc := s[i]
+				i++
+				switch esc {
+				case '"', '\'', '\\':
+					val.WriteByte(esc)
+				default:
+					val.WriteByte('\\')
+					val.WriteByte(esc)
+				}
+				continue
+			}
+			if ch == quote {
+				closed = true
+				break
+			}
+			val.WriteByte(ch)
+		}
+		if !closed {
+			return nil, fmt.Errorf("unterminated quoted string for binding key %q", key)
+		}
+
+		if i < len(s) && s[i] != ' ' && s[i] != '\t' {
+			return nil, fmt.Errorf("unexpected trailing characters %q after value for %q", s[i:], key)
+		}
+		out[key] = val.String()
+	}
+
+	if len(out) == 0 {
+		return nil, fmt.Errorf("empty # lomorf:bind directive (expected go=\"...\" and/or ts=\"...\")")
+	}
+	return out, nil
+}
+
+func (c *Checker) mergeBindDirectives(directives []ast.Directive) (goVal, tsVal string, hasGo, hasTS bool) {
+	for _, d := range directives {
+		kv, err := parseBindPayload(d.Payload)
+		if err != nil {
+			c.addError(d.Pos, ErrInvalidBinding, "%v", err)
+			continue
+		}
+		if v, ok := kv["go"]; ok {
+			if hasGo {
+				c.addError(d.Pos, ErrInvalidBinding, "duplicate \"go\" binding directive")
+			} else {
+				hasGo = true
+				goVal = v
+			}
+		}
+		if v, ok := kv["ts"]; ok {
+			if hasTS {
+				c.addError(d.Pos, ErrInvalidBinding, "duplicate \"ts\" binding directive")
+			} else {
+				hasTS = true
+				tsVal = v
+			}
+		}
+	}
+	return goVal, tsVal, hasGo, hasTS
+}
+
+func defaultGoExportedName(name string) string {
+	parts := strings.Split(name, "_")
+	var b strings.Builder
+	for _, p := range parts {
+		if p == "" {
+			continue
+		}
+		runes := []rune(p)
+		runes[0] = unicode.ToUpper(runes[0])
+		b.WriteString(string(runes))
+	}
+	res := b.String()
+	if res == "" {
+		return "Exported"
+	}
+	return res
+}
+
+func parseGoTypeBinding(raw, className string) (*GoTypeBinding, error) {
+	rest := raw
+	isPtr := false
+	if strings.HasPrefix(rest, "*") {
+		isPtr = true
+		rest = rest[1:]
+	}
+	if rest == "" {
+		return nil, fmt.Errorf("go binding cannot be empty")
+	}
+	if strings.Count(rest, ":") > 1 {
+		return nil, fmt.Errorf("go binding %q must contain at most one ':' separating import path and type name", raw)
+	}
+
+	var importPath, typeName string
+	if idx := strings.IndexByte(rest, ':'); idx >= 0 {
+		importPath = rest[:idx]
+		typeName = rest[idx+1:]
+	} else {
+		importPath = rest
+		typeName = ""
+	}
+
+	if typeName == "" {
+		typeName = defaultGoExportedName(className)
+	}
+	if !isValidGoIdent(typeName) {
+		return nil, fmt.Errorf("invalid Go type name %q", typeName)
+	}
+	if importPath != "" {
+		if strings.ContainsAny(importPath, " \t\r\n\"'`") {
+			return nil, fmt.Errorf("invalid Go import path %q", importPath)
+		}
+		if !isExportedGoIdent(typeName) {
+			return nil, fmt.Errorf("Go type name %q from external package %q must be exported (start with an uppercase letter)", typeName, importPath)
+		}
+	}
+
+	return &GoTypeBinding{
+		ImportPath: importPath,
+		TypeName:   typeName,
+		IsPointer:  isPtr,
+	}, nil
+}
+
+func parseTSTypeBinding(raw, className string) (*TSTypeBinding, error) {
+	if raw == "" {
+		return nil, fmt.Errorf("ts binding cannot be empty")
+	}
+	if strings.Count(raw, ":") > 1 {
+		return nil, fmt.Errorf("ts binding %q must contain at most one ':' separating module path and type name", raw)
+	}
+
+	var importPath, typeName string
+	if idx := strings.IndexByte(raw, ':'); idx >= 0 {
+		importPath = raw[:idx]
+		typeName = raw[idx+1:]
+	} else {
+		importPath = raw
+		typeName = ""
+	}
+
+	if typeName == "" {
+		typeName = className
+	}
+	if !isValidTSIdent(typeName) {
+		return nil, fmt.Errorf("invalid TypeScript type name %q", typeName)
+	}
+	if importPath != "" && strings.ContainsAny(importPath, " \t\r\n\"'`") {
+		return nil, fmt.Errorf("invalid TypeScript import path %q", importPath)
+	}
+
+	return &TSTypeBinding{
+		ImportPath: importPath,
+		TypeName:   typeName,
+	}, nil
+}
+
+func isValidGoIdent(s string) bool {
+	if s == "" || goReservedKeywords[s] {
+		return false
+	}
+	for i, r := range s {
+		if i == 0 {
+			if !unicode.IsLetter(r) && r != '_' {
+				return false
+			}
+		} else {
+			if !unicode.IsLetter(r) && !unicode.IsDigit(r) && r != '_' {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func isExportedGoIdent(s string) bool {
+	if !isValidGoIdent(s) {
+		return false
+	}
+	r, _ := utf8.DecodeRuneInString(s)
+	return unicode.IsUpper(r)
+}
+
+func isValidTSIdent(s string) bool {
+	if s == "" || tsReservedKeywords[s] {
+		return false
+	}
+	for i, r := range s {
+		if i == 0 {
+			if !unicode.IsLetter(r) && r != '_' && r != '$' {
+				return false
+			}
+		} else {
+			if !unicode.IsLetter(r) && !unicode.IsDigit(r) && r != '_' && r != '$' {
+				return false
+			}
+		}
+	}
+	return true
 }

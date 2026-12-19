@@ -85,6 +85,7 @@ const (
 	TokenRBrace      // }
 	TokenAt          // @
 	TokenPipe        // |
+	TokenDirective   // # lomorf:bind ...
 )
 
 var keywords = map[string]TokenType{
@@ -294,6 +295,8 @@ func (tt TokenType) String() string {
 		return "@"
 	case TokenPipe:
 		return "|"
+	case TokenDirective:
+		return "DIRECTIVE"
 	default:
 		return fmt.Sprintf("TOKEN(%d)", int(tt))
 	}
