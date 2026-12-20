@@ -80,6 +80,7 @@ class Asset:
   - Emits `import type { ... } from "module/path";` (grouped and alias-disambiguated automatically).
   - Omit `:TypeName` to default to the Python class name.
   - Use an empty module path with a colon for ambient/same-file types (e.g., `ts=":Asset"` — no `import type` is emitted).
+  - Externally bound TypeScript types omit generated interfaces and namespace factory functions/exports (emitting only `import type` when referenced).
 - **Partial bindings**: Specify only `go` or only `ts`; the omitted language generates the struct/interface normally.
 - **Unbound classes**: Classes without `# lomorf:bind` continue to be generated as Go structs and TypeScript interfaces.
 - **Field overrides**: Place `# lomorf:bind go="FieldName" ts="fieldName"` inline or on the line(s) above a field to override its emitted Go/TypeScript property name.

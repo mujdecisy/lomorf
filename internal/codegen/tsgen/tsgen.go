@@ -117,9 +117,12 @@ func GenerateBundle(modules []*checker.CheckedModule) (string, error) {
 		g.writeLine("")
 	}
 
-	// 1c. Emit internal 0-arg struct factory functions for namespaced structs
+	// 1c. Emit internal 0-arg struct factory functions for unbound namespaced structs
 	for _, ns := range nsOrder {
 		for _, cls := range nsClasses[ns] {
+			if cls.TSBinding != nil {
+				continue
+			}
 			fnInternal := tsInternalSymbol(cls.Namespace, cls.Name)
 			retType := g.tsClassType(cls)
 			g.writeLine(fmt.Sprintf("function %s(): %s {", fnInternal, retType))
@@ -166,6 +169,9 @@ func GenerateBundle(modules []*checker.CheckedModule) (string, error) {
 	// 4. Emit exported runtime namespace objects (`export const <ns> = { ... };`)
 	for _, ns := range nsOrder {
 		exps := nsExports[ns]
+		if len(exps) == 0 {
+			continue
+		}
 		g.writeLine(fmt.Sprintf("export const %s = {", safeTSName(ns)))
 		g.indent++
 		for _, exp := range exps {
@@ -1085,7 +1091,7 @@ func (g *Generator) emitZeroClassLiteral(cls *checker.ClassInfo) string {
 
 func (g *Generator) emitClassObjectLiteral(e *ast.CallExpr, cls *checker.ClassInfo) string {
 	if len(e.Args) == 0 && len(e.KwArgs) == 0 {
-		if g.bundled && cls.Namespace != "" {
+		if g.bundled && cls.Namespace != "" && cls.TSBinding == nil {
 			return fmt.Sprintf("%s()", tsInternalSymbol(cls.Namespace, cls.Name))
 		}
 		return g.emitZeroClassLiteral(cls)

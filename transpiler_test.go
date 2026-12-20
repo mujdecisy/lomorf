@@ -1893,8 +1893,120 @@ def check(a: Asset) -> billing.Item:
 		if strings.Contains(res.TSCode, "export namespace billing") {
 			t.Errorf("bound-only namespace should not emit empty TS namespace block:\n%s", res.TSCode)
 		}
-		if !strings.Contains(res.TSCode, "function _ns_billing_Item(): Item") {
-			t.Errorf("expected namespaced TS factory returning bound Item:\n%s", res.TSCode)
+		if strings.Contains(res.TSCode, "_ns_billing_Item") {
+			t.Errorf("TS-bound namespaced class should not emit factory function:\n%s", res.TSCode)
+		}
+		if strings.Contains(res.TSCode, "export const billing") {
+			t.Errorf("bound-only namespace should not emit empty TS runtime namespace object:\n%s", res.TSCode)
+		}
+		if !strings.Contains(res.TSCode, `import type { Item } from "./billing_pb";`) {
+			t.Errorf("expected TS import type for referenced bound Item:\n%s", res.TSCode)
+		}
+		if !strings.Contains(res.TSCode, `let it: Item = { sku: "" };`) {
+			t.Errorf("expected inline zero object literal for instantiated namespaced TS-bound Item:\n%s", res.TSCode)
+		}
+	})
+
+	t.Run("namespaced_bound_types_omit_ts_factories", func(t *testing.T) {
+		dir := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(dir, "graph"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		messagesPy := `
+# lomorf:bind go="*example.com/pb:Node" ts="./pb:Node"
+class Node:
+    pass
+
+# lomorf:bind go="*example.com/pb:Binding" ts="./pb:Binding"
+class Binding:
+    id: str
+
+# lomorf:bind go="*example.com/pb:UnusedMsg" ts="./pb:UnusedMsg"
+class UnusedMsg:
+    pass
+
+# lomorf:bind go="*example.com/pb:GoOnly"
+class GoOnly:
+    label: str
+
+class Summary:
+    count: int
+`
+		logicPy := `
+from messages import Node, Binding, GoOnly, Summary
+
+MAX_DEPTH: int = 10
+
+def summarize(n: Node, b: Binding, g: GoOnly) -> Summary:
+    s: Summary = Summary()
+    if b.id != "" and g.label != "":
+        s.count = 1
+    else:
+        s.count = 0
+    return s
+`
+		if err := os.WriteFile(filepath.Join(dir, "graph", "messages.py"), []byte(messagesPy), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "graph", "logic.py"), []byte(logicPy), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		res, err := transpiler.TranspileDir(dir, "", "", transpiler.Options{
+			GoPackage: "graphpkg",
+			EmitGo:    true,
+			EmitTS:    true,
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+
+		if !strings.Contains(res.TSCode, `import type { Node, Binding } from "./pb";`) {
+			t.Errorf("expected import type for Node and Binding:\n%s", res.TSCode)
+		}
+		if strings.Contains(res.TSCode, "UnusedMsg") {
+			t.Errorf("unused TS-bound namespaced class should not appear in TS output:\n%s", res.TSCode)
+		}
+		if !strings.Contains(res.TSCode, "export namespace graph {") {
+			t.Errorf("expected export namespace graph block:\n%s", res.TSCode)
+		}
+		if !strings.Contains(res.TSCode, "export interface GoOnly {") {
+			t.Errorf("expected GoOnly interface in graph namespace:\n%s", res.TSCode)
+		}
+		if !strings.Contains(res.TSCode, "export interface Summary {") {
+			t.Errorf("expected Summary interface in graph namespace:\n%s", res.TSCode)
+		}
+		if strings.Contains(res.TSCode, "export interface Node") || strings.Contains(res.TSCode, "export interface Binding") {
+			t.Errorf("TS-bound classes should not emit interfaces:\n%s", res.TSCode)
+		}
+		if strings.Contains(res.TSCode, "_ns_graph_Node") || strings.Contains(res.TSCode, "_ns_graph_Binding") || strings.Contains(res.TSCode, "_ns_graph_UnusedMsg") {
+			t.Errorf("TS-bound namespaced classes should not emit factory functions:\n%s", res.TSCode)
+		}
+		if !strings.Contains(res.TSCode, "function _ns_graph_GoOnly(): graph.GoOnly {") {
+			t.Errorf("expected factory function for GoOnly:\n%s", res.TSCode)
+		}
+		if !strings.Contains(res.TSCode, "function _ns_graph_Summary(): graph.Summary {") {
+			t.Errorf("expected factory function for Summary:\n%s", res.TSCode)
+		}
+		constIdx := strings.Index(res.TSCode, "export const graph = {")
+		if constIdx == -1 {
+			t.Fatalf("expected export const graph runtime object:\n%s", res.TSCode)
+		}
+		constBlock := res.TSCode[constIdx:]
+		for _, want := range []string{
+			"GoOnly: _ns_graph_GoOnly,",
+			"Summary: _ns_graph_Summary,",
+			"MAX_DEPTH: _ns_graph_MAX_DEPTH,",
+			"summarize: _ns_graph_summarize,",
+		} {
+			if !strings.Contains(constBlock, want) {
+				t.Errorf("expected %q in export const graph block:\n%s", want, constBlock)
+			}
+		}
+		for _, forbid := range []string{"Node:", "Binding:", "UnusedMsg:"} {
+			if strings.Contains(constBlock, forbid) {
+				t.Errorf("did not expect %q in export const graph block:\n%s", forbid, constBlock)
+			}
 		}
 	})
 }
@@ -2151,6 +2263,172 @@ func main() {
 	}
 	if strings.TrimSpace(string(sameOut)) != "ok" {
 		t.Fatalf("same-package Go binding got %q, want \"ok\"", string(sameOut))
+	}
+
+	// 6. Namespaced bound protobuf-style types E2E (opaque pass & partial-field stubs with extra required TS fields)
+	nsPyDir := filepath.Join(tmpDir, "ns_py")
+	if err := os.MkdirAll(filepath.Join(nsPyDir, "graph"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	nsMessagesPy := `# lomorf:bind go="*nse2e/pb:Node" ts="./pb.ts:Node"
+class Node:
+    pass
+
+# lomorf:bind go="*nse2e/pb:Binding" ts="./pb.ts:Binding"
+class Binding:
+    id: str
+
+class Summary:
+    binding_id: str
+    has_node: bool
+`
+	nsLogicPy := `from messages import Node, Binding, Summary
+
+def build_summary(node: Node, binding: Binding) -> Summary:
+    s: Summary = Summary()
+    s.binding_id = binding.id
+    s.has_node = True
+    return s
+`
+	if err := os.WriteFile(filepath.Join(nsPyDir, "graph", "messages.py"), []byte(nsMessagesPy), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(nsPyDir, "graph", "logic.py"), []byte(nsLogicPy), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	nsRes, err := transpiler.TranspileDir(nsPyDir, "", "", transpiler.Options{
+		GoPackage: "nslogic",
+		EmitGo:    true,
+		EmitTS:    true,
+	})
+	if err != nil {
+		t.Fatalf("failed to transpile namespaced bound source: %v", err)
+	}
+	if strings.Contains(nsRes.TSCode, "_ns_graph_Node") || strings.Contains(nsRes.TSCode, "_ns_graph_Binding") {
+		t.Fatalf("namespaced bound TS code should not emit bound factories:\n%s", nsRes.TSCode)
+	}
+
+	nsPyRunner := `import json, sys
+sys.path.insert(0, ` + `"` + filepath.Join(nsPyDir, "graph") + `"` + `)
+import messages, logic
+
+n = messages.Node()
+b = messages.Binding()
+b.id = "b-42"
+s = logic.build_summary(n, b)
+print(json.dumps({"binding_id": s.binding_id, "has_node": s.has_node}))
+`
+	nsPyCmd := exec.Command("python3", "-c", nsPyRunner)
+	nsPyOutBytes, err := nsPyCmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("namespaced python run failed: %v\n%s", err, string(nsPyOutBytes))
+	}
+	nsPyOut := strings.TrimSpace(strings.ReplaceAll(string(nsPyOutBytes), ": ", ":"))
+	nsPyOut = strings.ReplaceAll(nsPyOut, ", ", ",")
+
+	nsGoDir := filepath.Join(tmpDir, "ns_go")
+	if err := os.MkdirAll(filepath.Join(nsGoDir, "pb"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(nsGoDir, "nslogic"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(nsGoDir, "go.mod"), []byte("module nse2e\n\ngo 1.21\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	nsGoPb := `package pb
+
+type Node struct {
+	TypeName string
+}
+
+type Binding struct {
+	TypeName     string
+	RequiredMeta int
+	Id           string
+}
+`
+	if err := os.WriteFile(filepath.Join(nsGoDir, "pb", "pb.go"), []byte(nsGoPb), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(nsGoDir, "nslogic", "nslogic.go"), []byte(nsRes.GoCode), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	nsGoMain := `package main
+
+import (
+	"encoding/json"
+	"fmt"
+
+	"nse2e/nslogic"
+	"nse2e/pb"
+)
+
+func main() {
+	s := nslogic.Graph.BuildSummary(&pb.Node{TypeName: "Node"}, &pb.Binding{TypeName: "Binding", RequiredMeta: 7, Id: "b-42"})
+	b, _ := json.Marshal(map[string]any{"binding_id": s.BindingId, "has_node": s.HasNode})
+	fmt.Println(string(b))
+}
+`
+	if err := os.WriteFile(filepath.Join(nsGoDir, "main.go"), []byte(nsGoMain), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	nsVetCmd := exec.Command("go", "vet", "./...")
+	nsVetCmd.Dir = nsGoDir
+	if vetOut, err := nsVetCmd.CombinedOutput(); err != nil {
+		t.Fatalf("go vet failed on namespaced bound code: %v\n%s\nCode:\n%s", err, string(vetOut), nsRes.GoCode)
+	}
+	nsGoCmd := exec.Command("go", "run", ".")
+	nsGoCmd.Dir = nsGoDir
+	nsGoOutBytes, err := nsGoCmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("go run failed on namespaced bound code: %v\n%s\nCode:\n%s", err, string(nsGoOutBytes), nsRes.GoCode)
+	}
+	nsGoOut := strings.TrimSpace(string(nsGoOutBytes))
+
+	nsTSDir := filepath.Join(tmpDir, "ns_ts")
+	if err := os.MkdirAll(nsTSDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	nsTSPb := `export interface Node {
+  $typeName: string;
+  requiredMeta: number;
+}
+
+export interface Binding {
+  $typeName: string;
+  requiredMeta: number;
+  id: string;
+}
+`
+	if err := os.WriteFile(filepath.Join(nsTSDir, "pb.ts"), []byte(nsTSPb), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(nsTSDir, "nslogic.ts"), []byte(nsRes.TSCode), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	nsTSMain := `import { graph } from "./nslogic.ts";
+import type { Node, Binding } from "./pb.ts";
+
+const node: Node = { $typeName: "Node", requiredMeta: 1 };
+const binding: Binding = { $typeName: "Binding", requiredMeta: 7, id: "b-42" };
+const summary = graph.build_summary(node, binding);
+console.log(JSON.stringify({ binding_id: summary.binding_id, has_node: summary.has_node }));
+`
+	if err := os.WriteFile(filepath.Join(nsTSDir, "main.ts"), []byte(nsTSMain), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	nsNodeCmd := exec.Command("node", "main.ts")
+	nsNodeCmd.Dir = nsTSDir
+	nsTSOutBytes, err := nsNodeCmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("node run failed on namespaced bound TS code: %v\n%s\nCode:\n%s", err, string(nsTSOutBytes), nsRes.TSCode)
+	}
+	nsTSOut := strings.TrimSpace(string(nsTSOutBytes))
+
+	nsWant := `{"binding_id":"b-42","has_node":true}`
+	if nsPyOut != nsWant || nsGoOut != nsWant || nsTSOut != nsWant {
+		t.Fatalf("namespaced bound parity mismatch (want %s):\n  py: %s\n  go: %s\n  ts: %s", nsWant, nsPyOut, nsGoOut, nsTSOut)
 	}
 }
 
